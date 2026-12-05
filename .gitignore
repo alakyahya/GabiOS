@@ -1,0 +1,25 @@
+.venv/
+node_modules/
+data/
+runtime/
+backups/
+dist/
+__pycache__/
+*.pyc
+
+# Secrets and local state
+.env
+.env.*
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.db
+*.log
+*-api-key.txt
+api-token.txt
+.claude/settings.local.json
+
+# Owner-only notes, reports and live checks; never published
+docs/private/
+tests/local/
+AGENTS.md

@@ -1,0 +1,119 @@
+/* GabiOS design tokens.
+   Concept: an archive desk. Cool paper greys, ink-black type and one accent borrowed from
+   the violet ink of a date stamp. Colour otherwise encodes provenance: each agent keeps
+   one hue everywhere it appears. */
+
+@font-face { font-family: 'Schibsted Grotesk'; font-style: normal; font-weight: 400 900; font-display: swap;
+  src: url('/assets/fonts/schibsted-grotesk-latin-ext-wght-normal.woff2') format('woff2');
+  unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C0, U+2113, U+2C60-2C7F, U+A720-A7FF; }
+@font-face { font-family: 'Schibsted Grotesk'; font-style: normal; font-weight: 400 900; font-display: swap;
+  src: url('/assets/fonts/schibsted-grotesk-latin-wght-normal.woff2') format('woff2');
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD; }
+@font-face { font-family: 'Newsreader'; font-style: normal; font-weight: 200 800; font-display: swap;
+  src: url('/assets/fonts/newsreader-latin-ext-wght-normal.woff2') format('woff2');
+  unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C0, U+2113, U+2C60-2C7F, U+A720-A7FF; }
+@font-face { font-family: 'Newsreader'; font-style: normal; font-weight: 200 800; font-display: swap;
+  src: url('/assets/fonts/newsreader-latin-wght-normal.woff2') format('woff2');
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD; }
+@font-face { font-family: 'Newsreader'; font-style: italic; font-weight: 200 800; font-display: swap;
+  src: url('/assets/fonts/newsreader-latin-wght-italic.woff2') format('woff2');
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD; }
+@font-face { font-family: 'IBM Plex Mono'; font-style: normal; font-weight: 400; font-display: swap;
+  src: url('/assets/fonts/ibm-plex-mono-latin-400-normal.woff2') format('woff2'); unicode-range: U+0000-00FF, U+0131, U+2000-206F; }
+@font-face { font-family: 'IBM Plex Mono'; font-style: normal; font-weight: 400; font-display: swap;
+  src: url('/assets/fonts/ibm-plex-mono-latin-ext-400-normal.woff2') format('woff2'); unicode-range: U+0100-024F, U+1E00-1EFF; }
+@font-face { font-family: 'IBM Plex Mono'; font-style: normal; font-weight: 500; font-display: swap;
+  src: url('/assets/fonts/ibm-plex-mono-latin-500-normal.woff2') format('woff2'); unicode-range: U+0000-00FF, U+0131, U+2000-206F; }
+@font-face { font-family: 'IBM Plex Mono'; font-style: normal; font-weight: 500; font-display: swap;
+  src: url('/assets/fonts/ibm-plex-mono-latin-ext-500-normal.woff2') format('woff2'); unicode-range: U+0100-024F, U+1E00-1EFF; }
+
+@layer reset, tokens, base, layout, components, screens, utilities;
+
+@layer tokens {
+  :root {
+    --font-ui: 'Schibsted Grotesk', 'Segoe UI Variable', 'Segoe UI', system-ui, sans-serif;
+    --font-read: 'Newsreader', 'Iowan Old Style', Georgia, serif;
+    --font-mono: 'IBM Plex Mono', 'Cascadia Mono', Consolas, ui-monospace, monospace;
+
+    --t-micro: 11px;
+    --t-xs: 12px;
+    --t-sm: 13px;
+    --t-base: 14px;
+    --t-md: 15.5px;
+    --t-lg: 18px;
+    --t-xl: 22px;
+    --t-2xl: 28px;
+    --t-3xl: 36px;
+
+    --s1: 4px; --s2: 8px; --s3: 12px; --s4: 16px; --s5: 20px; --s6: 24px; --s8: 32px; --s10: 40px; --s12: 48px;
+    --r-xs: 3px; --r-sm: 5px; --r: 7px; --r-lg: 11px;
+    --side: 248px;
+    --inspector: 460px;
+    --row: 40px;
+    --ease: cubic-bezier(.2, .7, .2, 1);
+
+    /* Paper (light) */
+    --canvas: #f3f4f1;
+    --surface: #ffffff;
+    --surface-2: #ecedea;
+    --surface-3: #e3e5e0;
+    --hover: rgba(24, 26, 32, .045);
+    --selected: rgba(90, 63, 217, .08);
+    --line: #dfe1dc;
+    --line-strong: #c8cbc4;
+    --ink: #16171b;
+    --ink-2: #474a52;
+    --ink-3: #777b84;
+    --ink-4: #a2a6ad;
+    --stamp: #5a3fd9;
+    --stamp-hover: #4a30c7;
+    --stamp-soft: #eeeafc;
+    --stamp-line: #c9bff4;
+    --on-stamp: #ffffff;
+    --ok: #17845a; --ok-soft: #e3f3ea;
+    --warn: #a86a12; --warn-soft: #f8eedb;
+    --risk: #c13a2d; --risk-soft: #fbe7e4;
+    --info: #2a64b5; --info-soft: #e5eefb;
+    --muted-soft: #eceeea;
+    --a-claude: #c8642a; --a-codex: #0d8a68; --a-hermes: #b23a8a; --a-antigravity: #2d68d6;
+    --a-ollama: #5c6470; --a-gemini: #1f8fa6; --a-self: var(--stamp); --a-other: #8a8f98;
+    --shadow-1: 0 1px 2px rgba(22, 23, 27, .06);
+    --shadow-pop: 0 18px 40px -16px rgba(22, 23, 27, .28), 0 2px 8px rgba(22, 23, 27, .08);
+    --scrim: rgba(22, 23, 27, .36);
+    color-scheme: light;
+  }
+
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --canvas: #111215; --surface: #18191d; --surface-2: #202227; --surface-3: #282a30;
+      --hover: rgba(236, 237, 240, .05); --selected: rgba(168, 151, 255, .12);
+      --line: #2a2c32; --line-strong: #3a3d45;
+      --ink: #ecedf0; --ink-2: #b0b3bb; --ink-3: #7c808a; --ink-4: #585c65;
+      --stamp: #a897ff; --stamp-hover: #bcaeff; --stamp-soft: #262142; --stamp-line: #4a3f86; --on-stamp: #120f24;
+      --ok: #4cc28c; --ok-soft: #15291f; --warn: #e2a64a; --warn-soft: #2c2312;
+      --risk: #f07a6c; --risk-soft: #321a17; --info: #6fa3f0; --info-soft: #172338; --muted-soft: #22242a;
+      --a-claude: #ec925c; --a-codex: #3fc79d; --a-hermes: #e070b9; --a-antigravity: #6d9cf2;
+      --a-ollama: #9aa2ae; --a-gemini: #58c3d6; --a-other: #8f949d;
+      --shadow-1: 0 1px 2px rgba(0, 0, 0, .4);
+      --shadow-pop: 0 22px 48px -18px rgba(0, 0, 0, .7), 0 2px 10px rgba(0, 0, 0, .35);
+      --scrim: rgba(0, 0, 0, .55);
+      color-scheme: dark;
+    }
+  }
+  :root[data-theme="dark"] {
+    --canvas: #111215; --surface: #18191d; --surface-2: #202227; --surface-3: #282a30;
+    --hover: rgba(236, 237, 240, .05); --selected: rgba(168, 151, 255, .12);
+    --line: #2a2c32; --line-strong: #3a3d45;
+    --ink: #ecedf0; --ink-2: #b0b3bb; --ink-3: #7c808a; --ink-4: #585c65;
+    --stamp: #a897ff; --stamp-hover: #bcaeff; --stamp-soft: #262142; --stamp-line: #4a3f86; --on-stamp: #120f24;
+    --ok: #4cc28c; --ok-soft: #15291f; --warn: #e2a64a; --warn-soft: #2c2312;
+    --risk: #f07a6c; --risk-soft: #321a17; --info: #6fa3f0; --info-soft: #172338; --muted-soft: #22242a;
+    --a-claude: #ec925c; --a-codex: #3fc79d; --a-hermes: #e070b9; --a-antigravity: #6d9cf2;
+    --a-ollama: #9aa2ae; --a-gemini: #58c3d6; --a-other: #8f949d;
+    --shadow-1: 0 1px 2px rgba(0, 0, 0, .4);
+    --shadow-pop: 0 22px 48px -18px rgba(0, 0, 0, .7), 0 2px 10px rgba(0, 0, 0, .35);
+    --scrim: rgba(0, 0, 0, .55);
+    color-scheme: dark;
+  }
+  :root[data-density="compact"] { --row: 34px; }
+}

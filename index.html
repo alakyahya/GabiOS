@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="tr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>GabiOS</title>
+  <style>
+    :root { --bg: #f3f4f1; --surface: #fff; --ink: #16171b; --ink-2: #474a52; --line: #dfe1dc; --stamp: #5a3fd9; --stamp-line: #c9bff4; --on-stamp: #fff;
+      font-family: 'Schibsted Grotesk', 'Segoe UI Variable', 'Segoe UI', system-ui, sans-serif; }
+    @media (prefers-color-scheme: dark) { :root { --bg: #111215; --surface: #18191d; --ink: #ecedf0; --ink-2: #b0b3bb; --line: #2a2c32; --stamp: #a897ff; --stamp-line: #4a3f86; --on-stamp: #120f24; } }
+    * { box-sizing: border-box; }
+    body { margin: 0; min-height: 100vh; display: grid; place-items: center; padding: 24px; background: var(--bg); color: var(--ink); }
+    main { width: min(100%, 460px); display: grid; gap: 18px; }
+    .mark { display: flex; align-items: center; gap: 8px; }
+    .mark b { font-size: 34px; font-weight: 800; letter-spacing: -.04em; }
+    .mark i { font-style: normal; font-family: Consolas, ui-monospace, monospace; font-size: 12px; letter-spacing: .14em; color: var(--stamp); border: 1.5px solid var(--stamp-line); border-radius: 3px; padding: 2px 5px; }
+    p { margin: 0; color: var(--ink-2); line-height: 1.6; }
+    a.open { justify-self: start; padding: 11px 18px; border-radius: 6px; background: var(--stamp); color: var(--on-stamp); font-weight: 650; text-decoration: none; }
+    a.open:focus-visible { outline: 2px solid var(--ink); outline-offset: 3px; }
+    small { color: var(--ink-2); border-top: 1px solid var(--line); padding-top: 14px; line-height: 1.6; }
+    code { font-family: Consolas, ui-monospace, monospace; }
+  </style>
+</head>
+<body>
+  <main>
+    <div class="mark"><b>Gabi</b><i>OS</i></div>
+    <p>Ajanlarla yaptığın konuşmalar, kararların, projelerin ve günlerin tek bir yerde.</p>
+    <a class="open" href="http://127.0.0.1:8790/">GabiOS'u aç</a>
+    <small>Açılmazsa bu klasördeki <code>baslat.bat</code> dosyasını çalıştır. Bu sayfa yalnızca bir giriş bağlantısıdır.</small>
+  </main>
+</body>
+</html>

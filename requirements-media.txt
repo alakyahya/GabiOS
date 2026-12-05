@@ -1,0 +1,2 @@
+# User-selected photo/screenshot cover validation and thumbnails.
+Pillow==12.3.0

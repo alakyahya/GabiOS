@@ -1,0 +1,22 @@
+{
+  "name": "gabios",
+  "private": true,
+  "type": "module",
+  "version": "0.3.0",
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "analyze": "node scripts/build.mjs --analyze",
+    "start": ".venv\\Scripts\\python.exe scripts\\run_server.py"
+  },
+  "dependencies": {
+    "@fontsource-variable/schibsted-grotesk": "^5.2.0",
+    "@fontsource-variable/newsreader": "^5.2.0",
+    "@fontsource/ibm-plex-mono": "^5.2.0",
+    "lucide-react": "^0.468.0",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0"
+  },
+  "devDependencies": {
+    "esbuild": "^0.25.0"
+  }
+}
