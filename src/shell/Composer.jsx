@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { post } from '../lib/api.js';
-import { invalidate, useQuery } from '../lib/store.js';
+import { useQuery } from '../lib/store.js';
+import { at } from '../lib/data.js';
 import { dayKey } from '../lib/format.js';
 import { KIND_OPTIONS, PRIORITY, TASK_STATUS, PROJECT_STATE, MOODS } from '../lib/labels.js';
 import { Dialog, Field, Button, ErrorNotice, Chip, useToast } from '../ui/index.jsx';
@@ -11,8 +12,8 @@ const TITLES = { record: 'Yeni hafıza kaydı', task: 'Yeni iş', project: 'Yeni
 
 export function Composer({ type, preset }) {
   const toast = useToast();
-  const { data: projects } = useQuery('v2/projects', '/api/v2/projects');
-  const { data: overview } = useQuery('v3/overview', '/api/v3/overview');
+  const { data: projects } = useQuery(at.projects);
+  const { data: overview } = useQuery(at.overview);
   const [form, setForm] = useState({
     title: '', body: '', kind: 'Not', status: 'Taslak', project: 'Genel', tags: '',
     project_id: '', priority: 'normal', task_status: 'todo', due_date: '',
@@ -52,7 +53,6 @@ export function Composer({ type, preset }) {
         created = await post('/api/v2/journal', { title: form.title.trim() || `Günlük · ${form.day}`, body: form.body, properties: {
           day: form.day, mood: form.mood } });
       }
-      invalidate('');
       toast(type === 'journal' ? 'Günlüğe eklendi' : 'Kaydedildi');
       closeComposer();
     } catch (err) {

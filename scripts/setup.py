@@ -48,7 +48,7 @@ def main():
 
     paths = read('paths.json')
     default_workspace = paths.get('workspace') or str(Path.home() / 'GabiWorkspace')
-    print('\nÇalışma alanı: projelerinin durduğu ana klasör. Buradaki her üst klasör bir proje sayılır.')
+    print('\nÇalışma alanı: işlerinin durduğu ana klasör. Dosyaların buradan kataloglanır; projeler konuşmalarından bulunur.')
     workspace = Path(ask('Çalışma alanı klasörü', default_workspace)).expanduser()
     workspace.mkdir(parents=True, exist_ok=True)
     default_vault = paths.get('vault') or str(workspace / 'Ai Hafıza' / 'Gabi')
@@ -70,7 +70,7 @@ def main():
 
     print('\nKurulum tamam. GabiOS\'u açmak için baslat.bat dosyasını çalıştır: http://127.0.0.1:8790')
     print('İlk açılışta konuşma geçmişin taranır; bilgisayarına göre birkaç dakika sürebilir.')
-    print('Kâhya ve günün çizimi için isteğe bağlı Anthropic API anahtarını Sistem > Kâhya ekranından girebilirsin.')
+    print('Projelerin bulunması, Kâhya ve günün çizimi için isteğe bağlı Anthropic API anahtarını Sistem > Ayarlar ekranından girebilirsin.')
 
 
 if __name__ == '__main__':

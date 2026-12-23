@@ -13,8 +13,10 @@ Every automatic decision is reversible from the interface; a record the user has
 touched is never re-triaged.
 """
 import re
+import sqlite3
 import unicodedata
 from .core import now, source_key
+from .sources import codex_metadata, codex_origin
 
 VERSION = 3
 DURABLE = re.compile(r'\b(her zaman|daima|hep|bundan sonra|bundan böyle|artık hep|asla|hiçbir zaman|hiç bir zaman|kesinlikle|her konuşmada|her seferinde|varsayılan olarak|unutma)\b', re.I)
@@ -28,7 +30,7 @@ MARKUP = re.compile(r'(\n\s*[-*]\s+.*){3,}|\n\s*\d+\.\s+.*\n\s*\d+\.\s+', re.M)
 BROKEN = re.compile('�')
 # Words that tie an instruction to one moment, file or object; such text is never auto-approved.
 SPECIFIC = re.compile(r'\b(onu|bunu|şunu|bunları|onları|bunun|onun|böyle|şöyle|öyle|bu kanka|hepsini|lütfen|yeniden yap|tekrar yap|ekle|revize|güncelle|ayarla|yerleştir|kaydet|linki|görsel \d|sahne\d|ekranın|şu kısım|bu dosya|bu klasör|şuraya|buraya)\b|%|x:|@\[', re.I)
-# A reply such as "tabi ki böyle yapalım" only makes sense next to the message it answers.
+# A reply such as "tamam, öyle yapalım" only makes sense next to the message it answers.
 REPLY = re.compile(r'^\W*(tabi|tabii|tamam|okey|ok|evet|hayır|olur|peki|aynen|süper|harika|güzel|anladım|tamamdır)\b', re.I)
 GENERATED_VOICE = re.compile(r'^\s*(Primary Request|Kullanıcı (tekrar )?(hatırlattı|istedi|belirtti)|Önceki kullanıcı kuralı|SON İNSAN|Kurallar:|ÖNEMLİ:)|\b(Kullanıcının|kullanıcı kararı|bu sohbetin|hedefinin|kalıcı çalışma alanı|olağan ilerlemede)\b', re.I)
 AGENT_CLAIM_KINDS = {'result', 'verified_result', 'Sonuç', 'decision'}
@@ -40,27 +42,18 @@ def normalized(text):
     return re.sub(r'[^\w]+', ' ', text).strip()
 
 
-_CODEX = {'meta': None}
-
-
 def is_human(source):
-    """Codex marks subagent prompts as role=user; native thread metadata tells them apart."""
+    """Codex marks subagent prompts as role=user; its own table of sessions tells them apart."""
     origin = (source.get('source_origin') or {}).get('kind')
     if origin:
         return origin in ('human', 'user_role')
     if source.get('agent') != 'Codex':
         return True
-    if _CODEX['meta'] is None:
-        try:
-            from .sources import codex_metadata
-            _CODEX['meta'] = codex_metadata()
-        except Exception:
-            _CODEX['meta'] = {}
-    meta = _CODEX['meta'].get(source.get('session_id'))
-    if not meta:
-        return False
-    from .sources import codex_origin
-    return codex_origin(meta)['kind'] == 'human'
+    try:
+        meta = codex_metadata([source.get('session_id')]).get(source.get('session_id'))
+    except (OSError, sqlite3.Error):
+        meta = None
+    return bool(meta) and codex_origin(meta)['kind'] == 'human'
 
 
 def human_sources(n):
@@ -116,13 +109,17 @@ def assess(n):
 
 
 def candidates(store):
-    for n in store.all_notes():
-        if n.get('entity_type') or n.get('archived') or n.get('superseded_by'):
+    for lean in store.records():
+        if lean.get('entity_type') or lean.get('archived') or lean.get('superseded_by'):
             continue
-        triage = n.get('triage') or {}
-        if n.get('triage_locked') or triage.get('undone_at') or triage.get('version') == VERSION:
+        triage = lean.get('triage') or {}
+        if lean.get('triage_locked') or triage.get('undone_at') or triage.get('version') == VERSION:
             continue
-        if triage.get('verdict') in ('approve', 'dismiss', 'review') and (n.get('reviewed_by') in ('auto_triage', '', None)):
+        judged = triage.get('verdict') in ('approve', 'dismiss', 'review') and lean.get('reviewed_by') in ('auto_triage', '', None)
+        if not judged and (lean.get('status') != 'İncelemede' or lean.get('excluded_curation')):
+            continue
+        n = store.note(lean['id'])
+        if judged:
             # Earlier automatic decisions are re-evaluated when the rules change; user decisions never are.
             n['status'] = triage.get('previous_status') or 'İncelemede'
             n['excluded_curation'] = False
@@ -133,9 +130,7 @@ def candidates(store):
                 n['kind'] = triage.get('previous_kind') or n.get('kind')
             yield n
             continue
-        if n.get('reviewed_by') in ('user', 'explicit_user_evidence', 'Obsidian kullanıcı düzenlemesi'):
-            continue
-        if n.get('status') == 'İncelemede' and not n.get('excluded_curation'):
+        if n.get('reviewed_by') not in ('user', 'explicit_user_evidence', 'Obsidian kullanıcı düzenlemesi'):
             yield n
 
 
@@ -186,7 +181,6 @@ def merge_duplicates(store, notes):
 def run(store):
     """Triage pending candidates in place. Returns counts per verdict."""
     with store.lock:
-        _CODEX['meta'] = None
         pending = list(candidates(store))
         if not pending:
             return {'pending': 0}

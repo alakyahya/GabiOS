@@ -1,12 +1,14 @@
 import React, { useEffect, useState } from 'react';
-import { Search, MessageSquare, FileText, Users, Archive as ArchiveIcon, Plus, RotateCcw, FolderTree, AlertTriangle } from 'lucide-react';
-import { useQuery, invalidate } from '../../lib/store.js';
+import { Search, MessageSquare, Users, Archive as ArchiveIcon, Plus, RotateCcw, FolderTree } from 'lucide-react';
+import { useQuery } from '../../lib/store.js';
+import { at, conversationFilters, ARCHIVED_RECORDS } from '../../lib/data.js';
 import { patch } from '../../lib/api.js';
-import { Link, navigate, useLocation, setParams } from '../../lib/router.js';
-import { FILE_STATUS, AGENT_NOTES } from '../../lib/labels.js';
-import { num, relative, bytes, shortDate } from '../../lib/format.js';
-import { Tabs, Chip, Agent, Empty, Skeleton, ErrorNotice, Button, useDebounced, Badge, useToast } from '../../ui/index.jsx';
-import { openComposer, openPanel } from '../../shell/ui-state.js';
+import { navigate, useLocation, setParams } from '../../lib/router.js';
+import { FILE_STATUS, AGENT_NOTES, NO_PROJECT } from '../../lib/labels.js';
+import { num, relative, bytes } from '../../lib/format.js';
+import { Tabs, Chip, Agent, Empty, Skeleton, ErrorNotice, Button, useDebounced, Badge, useToast, Facts } from '../../ui/index.jsx';
+import { ConversationList, Yours } from '../../ui/conversations.jsx';
+import { openComposer, openPanel, opens } from '../../shell/ui-state.js';
 
 export function Archive({ tab }) {
   return (
@@ -28,14 +30,13 @@ export function Archive({ tab }) {
 
 function Conversations() {
   const location = useLocation();
-  const agent = location.search.get('ajan') || '';
-  const project = location.search.get('proje') || '';
+  const { agent, project, yours } = conversationFilters(location.search);
   const [text, setText] = useState(location.search.get('q') || '');
-  const query = useDebounced(text, 250);
+  const typed = useDebounced(text, 250);
   const [limit, setLimit] = useState(40);
-  useEffect(() => { setLimit(40); }, [agent, project, query]);
-  const { data, loading, error, reload } = useQuery(`conversation-list?${agent}|${project}|${query}|${limit}`, '/api/conversation-list', { query: { agent, project, query, limit } });
-  let lastDay = null;
+  useEffect(() => { setLimit(40); }, [agent, project, yours, typed]);
+  const query = { agent, project, yours, query: typed, limit };
+  const { data, loading, error, reload } = useQuery(at.conversations(query));
   return (
     <div style={{ display: 'grid', gap: 16 }}>
       <div className="toolbar">
@@ -52,31 +53,15 @@ function Conversations() {
             <Agent name={a.agent} />
           </Chip>
         ))}
+        <span className="chip-sep" aria-hidden="true" />
+        <Yours pressed={yours} count={data?.yours} onChange={(on) => setParams({ benim: on ? 1 : null })} />
       </div>
-      <p className="muted" style={{ fontSize: 12 }}>Mesajların tam metninde aramak için <kbd className="kbd">Ctrl K</kbd> kullan.</p>
+      <p className="muted with-keyboard">Mesajların tam metninde aramak için <kbd className="kbd">Ctrl K</kbd> kullan.</p>
       <ErrorNotice error={error} onRetry={reload} />
       {loading ? <Skeleton rows={8} /> : !data?.items?.length ? <Empty center icon={MessageSquare} title="Konuşma bulunamadı" /> : (
-        <div className="panel list conv-list">
-          {data.items.map((c) => {
-            const day = shortDate(c.last_at);
-            const header = day !== lastDay ? <div className="list-day label" key={`d-${c.hash}`}>{day || 'Tarihsiz'}</div> : null;
-            lastDay = day;
-            return (
-              <React.Fragment key={c.hash}>
-                {header}
-                <Link to={`/arsiv/konusma/${c.hash}`} className="item conv-row" style={{ gridTemplateColumns: 'minmax(0,1fr) auto' }}>
-                  <span className="item-main">
-                    <span className="item-title">{c.display_title}</span>
-                    <span className="item-sub"><Agent name={c.agent} />{c.project ? ` · ${c.project}` : ''} · {num(c.turn_count || 0)} mesaj{c.complete ? '' : ' · kısmi kaynak'}</span>
-                  </span>
-                  <span className="item-meta">{relative(c.last_at)}</span>
-                </Link>
-              </React.Fragment>
-            );
-          })}
-        </div>
+        <ConversationList items={data.items} query={query} />
       )}
-      {data && data.total > data.items.length && <div><Button onClick={() => setLimit((l) => l + 60)}>{num(data.total - data.items.length)} konuşma daha</Button></div>}
+      {data && data.total > data.items.length && <div><Button onClick={() => setLimit((l) => l * 2 + 20)}>{num(data.total - data.items.length)} konuşma daha</Button></div>}
     </div>
   );
 }
@@ -87,17 +72,17 @@ function Files() {
   const query = useDebounced(text, 300);
   const [offset, setOffset] = useState(0);
   useEffect(() => { setOffset(0); }, [query, status]);
-  const { data, loading, error, reload } = useQuery(`file-catalog?${query}|${status}|${offset}`, '/api/file-catalog', { query: { query, status, offset, limit: 50 } });
+  const { data, loading, error, reload } = useQuery(at.files({ query, status, offset }));
   const counts = data?.counts || {};
   const state = data?.state || {};
   return (
     <div style={{ display: 'grid', gap: 16 }}>
-      <div className="catalog-summary panel panel-pad">
-        <div><span className="label">Katalog</span><strong className="tnum">{num(state.scoped_files || 0)}</strong><span className="muted">dosya</span></div>
-        <div><span className="label">Metni okunan</span><strong className="tnum">{num((counts.text_indexed || 0) + (counts.partial_text || 0))}</strong><span className="muted">dosya</span></div>
-        <div><span className="label">Atlanan teknik klasör</span><strong className="tnum">{num(state.excluded_technical || 0)}</strong><span className="muted">node_modules, .venv, .git…</span></div>
-        <div><span className="label">Son tarama</span><strong>{state.finished ? relative(state.finished) : state.running ? 'sürüyor' : '—'}</strong><span className="muted">30 dakikada bir</span></div>
-      </div>
+      <Facts items={[
+        ['Katalogdaki dosya', num(state.scoped_files || 0)],
+        ['Metni okunan dosya', num((counts.text_indexed || 0) + (counts.partial_text || 0))],
+        ['Atlanan teknik klasör', num(state.excluded_technical || 0), 'node_modules, .venv, .git ve benzerleri'],
+        ['Son tarama', state.finished ? relative(state.finished) : state.running ? 'sürüyor' : '—', '5 dakikada bir'],
+      ]} />
       <div className="toolbar">
         <div className="search-input" style={{ flex: '1 1 260px', maxWidth: 420 }}>
           <Search aria-hidden="true" />
@@ -109,17 +94,16 @@ function Files() {
         </select>
       </div>
       <ErrorNotice error={error} onRetry={reload} />
-      {loading ? <Skeleton rows={8} /> : !data?.items?.length ? <Empty center icon={FolderTree} title="Dosya bulunamadı" /> : (
+      {loading ? <Skeleton rows={8} /> : !data?.items?.length ? <Empty center icon={FolderTree} title="Dosya bulunamadı">Burada yalnızca adlarda ve yollarda aranır. Dosyaların içinde aramak için <kbd className="kbd">Ctrl K</kbd> kullan.</Empty> : (
         <div className="panel list">
           {data.items.map((f) => {
             const readable = f.status === 'text_indexed' || f.status === 'partial_text';
             const name = f.path.split('\\').pop();
             const folder = f.path.slice(0, f.path.length - name.length).replace(f.root, '').replace(/^\\/, '');
             return (
-              <button key={f.path} type="button" className="item" style={{ gridTemplateColumns: '28px minmax(0,1fr) auto' }} disabled={!readable} onClick={() => readable && openPanel('file', f.path)} title={f.detail}>
-                <span className="item-lead">{f.status === 'error' ? <AlertTriangle /> : <FileText />}</span>
+              <button key={f.path} type="button" className="item" style={{ gridTemplateColumns: 'minmax(0,1fr) auto' }} disabled={!readable} {...opens('file', f.path)} title={f.detail}>
                 <span className="item-main"><span className="item-title">{name}</span><span className="item-sub">{folder || f.root}</span></span>
-                <span className="item-meta"><Badge tone={readable ? '' : 'outline'}>{FILE_STATUS[f.status] || f.status}</Badge><span className="tnum">{bytes(f.size)}</span></span>
+                <span className="item-meta">{!readable && <Badge tone={f.status === 'error' ? 'risk' : ''}>{FILE_STATUS[f.status] || f.status}</Badge>}<span className="tnum">{bytes(f.size)}</span></span>
               </button>
             );
           })}
@@ -132,23 +116,22 @@ function Files() {
           <Button size="sm" disabled={offset + 50 >= data.total} onClick={() => setOffset((o) => o + 50)}>Sonraki</Button>
         </div>
       )}
-      {data?.issues?.length > 0 && <p className="muted" style={{ fontSize: 12 }}>{data.issues.length} klasör veya dosya okunamadı; ayrıntılar Sistem › Kaynaklar'da.</p>}
+      {data?.issues?.length > 0 && <p className="muted">{data.issues.length} klasör veya dosya okunamadı; ayrıntılar Sistem › Kaynaklar'da.</p>}
     </div>
   );
 }
 
 function People() {
-  const { data, loading } = useQuery('v2/people', '/api/v2/people');
+  const { data, loading } = useQuery(at.people);
   const items = data?.items || [];
   return (
     <div style={{ display: 'grid', gap: 16 }}>
-      <div className="toolbar"><span className="muted" style={{ fontSize: 13 }}>Kişiler yalnızca senin eklediğin kayıtlardır; konuşmalardan otomatik kişi üretilmez.</span>
+      <div className="toolbar"><span className="muted">Kişiler yalnızca senin eklediğin kayıtlardır; konuşmalardan otomatik kişi üretilmez.</span>
         <Button variant="primary" icon={Plus} onClick={() => openComposer('person')} style={{ marginLeft: 'auto' }}>Kişi ekle</Button></div>
       {loading ? <Skeleton rows={4} /> : !items.length ? <Empty center icon={Users} title="Henüz kişi yok">Birlikte çalıştığın insanları ekle; ajanlar projelerde onları adlarıyla tanır.</Empty> : (
-        <div className="people-grid">
+        <div className="list">
           {items.map((p) => (
-            <button key={p.id} type="button" className="person-card" onClick={() => openPanel('person', p.id)}>
-              <span className="avatar" aria-hidden="true">{p.title.slice(0, 1).toLocaleUpperCase('tr-TR')}</span>
+            <button key={p.id} type="button" className="item" style={{ gridTemplateColumns: 'minmax(0,1fr)' }} {...opens('person', p.id)}>
               <span className="item-main"><span className="item-title">{p.title}</span><span className="item-sub">{p.relationship || 'İlişki belirtilmedi'}</span></span>
             </button>
           ))}
@@ -160,21 +143,19 @@ function People() {
 
 function Archived() {
   const toast = useToast();
-  const { data: work, loading } = useQuery('v2/archive', '/api/v2/archive');
-  const { data: memory } = useQuery('v3/records?lifecycle=archived', '/api/v3/records', { query: { lifecycle: 'archived', limit: 200 } });
+  const { data: work, loading } = useQuery(at.archived);
+  const { data: memory } = useQuery(ARCHIVED_RECORDS);
   const collection = { task: 'tasks', project: 'projects', person: 'people', journal: 'journal', view: 'views' };
   const label = { task: 'İş', project: 'Proje', person: 'Kişi', journal: 'Günlük', view: 'Görünüm' };
   async function restoreEntity(item) {
     try {
       await patch(`/api/v2/${collection[item.entity_type]}/${item.id}`, { archived: false, expectedRevision: item.revision });
-      invalidate('');
-      toast('Geri alındı');
+      toast(item.dismissed ? `“${item.title}” artık bir proje` : 'Geri alındı');
     } catch (e) { toast(e.message, { tone: 'error' }); }
   }
   async function restoreRecord(item) {
     try {
       await patch(`/api/notes/${encodeURIComponent(item.id)}`, { archived: false, expectedRevision: item.revision });
-      invalidate('');
       toast('Kayıt arşivden çıkarıldı');
     } catch (e) { toast(e.message, { tone: 'error' }); }
   }
@@ -182,19 +163,31 @@ function Archived() {
     ...(work?.items || []).map((i) => ({ ...i, kindLabel: label[i.entity_type], restore: () => restoreEntity(i), open: () => (i.entity_type === 'task' ? openPanel('task', i.id) : i.entity_type === 'person' ? openPanel('person', i.id) : i.entity_type === 'project' ? navigate(`/projeler/${i.id}`) : null) })),
     ...(memory?.items || []).map((i) => ({ ...i, kindLabel: 'Hafıza kaydı', restore: () => restoreRecord(i), open: () => openPanel('record', i.id) })),
   ].sort((a, b) => (b.updatedAt || '').localeCompare(a.updatedAt || ''));
-  if (loading) return <Skeleton rows={5} />;
-  if (!all.length) return <Empty center icon={ArchiveIcon} title="Arşiv boş">Arşivlediğin iş, proje, kişi ve kayıtlar burada durur; istediğin zaman geri alabilirsin.</Empty>;
-  return (
+  const [away, put] = [true, false].map((which) => all.filter((item) => Boolean(item.dismissed) === which));
+  const rows = (items) => (
     <div className="panel list">
-      {all.map((item) => (
+      {items.map((item) => (
         <div key={item.id} className="item" style={{ gridTemplateColumns: 'minmax(0,1fr) auto' }}>
           <button type="button" className="item-main" style={{ textAlign: 'left' }} onClick={item.open}>
             <span className="item-title">{item.title}</span>
-            <span className="item-sub">{item.kindLabel} · {item.project} · {relative(item.updatedAt)}</span>
+            <span className="item-sub">{item.dismissed ? NO_PROJECT[item.dismissed] : `${item.kindLabel} · ${item.project} · ${relative(item.updatedAt)}`}</span>
           </button>
-          <Button size="sm" icon={RotateCcw} onClick={item.restore}>Geri al</Button>
+          <Button size="sm" icon={RotateCcw} onClick={item.restore}>{item.dismissed ? 'Proje say' : 'Geri al'}</Button>
         </div>
       ))}
+    </div>
+  );
+  if (loading) return <Skeleton rows={5} />;
+  return (
+    <div style={{ display: 'grid', gap: 40 }}>
+      {put.length ? rows(put) : <Empty center icon={ArchiveIcon} title="Arşiv boş">Arşivlediğin iş, proje, kişi ve kayıtlar burada durur; istediğin zaman geri alabilirsin.</Empty>}
+      {away.length > 0 && (
+        <details className="put-away">
+          <summary>Proje sayılmayanlar ({num(away.length)})</summary>
+          <p className="muted">Adları yalnız klasörlerde geçen, başka bir projeyle birleşen ya da listeden çıkarılan kartlar. Biri gerçekten projeyse geri getir.</p>
+          {rows(away)}
+        </details>
+      )}
     </div>
   );
 }

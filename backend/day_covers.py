@@ -14,6 +14,7 @@ from fastapi.responses import FileResponse
 from starlette.concurrency import run_in_threadpool
 from PIL import Image, ImageOps
 from .core import now
+from .readcache import answer
 
 router = APIRouter(prefix='/api/day-covers')
 STORE = None
@@ -28,6 +29,7 @@ def setup(store):
             CREATE TABLE IF NOT EXISTS day_cover_revisions(
             day TEXT, revision INTEGER, data TEXT, at TEXT, PRIMARY KEY(day,revision));''')
         store.db.commit()
+        store.watch('day_covers')
 
 def valid_day(day):
     try:
@@ -37,9 +39,8 @@ def valid_day(day):
 
 def state(day):
     valid_day(day)
-    with STORE.lock:
-        row=STORE.db.execute('SELECT revision,data FROM day_covers WHERE day=?',(day,)).fetchone()
-        return {'day':day,'revision':row['revision'] if row else 0,'cover':json.loads(row['data']) if row else None}
+    row=STORE.reader().execute('SELECT revision,data FROM day_covers WHERE day=?',(day,)).fetchone()
+    return {'day':day,'revision':row['revision'] if row else 0,'cover':json.loads(row['data']) if row else None}
 
 def save(day,expected,cover):
     valid_day(day)
@@ -88,12 +89,13 @@ def media(identifier:str):
 
 @router.get('')
 def list_covers():
-    with STORE.lock:
-        return {'items':[{'day':r['day'],'revision':r['revision'],'cover':json.loads(r['data'])}
-                         for r in STORE.db.execute("SELECT * FROM day_covers WHERE data<>'null'")]}
+    return {'items':[{'day':r['day'],'revision':r['revision'],'cover':json.loads(r['data'])}
+                     for r in STORE.reader().execute("SELECT * FROM day_covers WHERE data<>'null'")]}
 
 @router.get('/{day}')
-def get_cover(day:str):return state(day)
+def get_cover(day:str):
+    valid_day(day)
+    return answer(STORE,('day-cover',day),('day_covers',),lambda:state(day))
 
 @router.post('/{day}')
 async def choose_cover(day:str,request:Request):

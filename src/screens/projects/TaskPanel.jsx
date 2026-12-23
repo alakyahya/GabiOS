@@ -1,7 +1,8 @@
 import React, { useEffect, useState } from 'react';
 import { Archive, RotateCcw } from 'lucide-react';
 import { patch, del } from '../../lib/api.js';
-import { useQuery, invalidate } from '../../lib/store.js';
+import { useQuery } from '../../lib/store.js';
+import { address, at } from '../../lib/data.js';
 import { Link } from '../../lib/router.js';
 import { TASK_STATUS, PRIORITY } from '../../lib/labels.js';
 import { fullDate } from '../../lib/format.js';
@@ -10,8 +11,8 @@ import { closePanel } from '../../shell/ui-state.js';
 
 export function TaskPanel({ id }) {
   const toast = useToast();
-  const { data: task, error, loading, reload } = useQuery(`v2/tasks/${id}`, `/api/v2/tasks/${encodeURIComponent(id)}`);
-  const { data: projects } = useQuery('v2/projects', '/api/v2/projects');
+  const { data: task, error, loading, reload } = useQuery(at.task(id));
+  const { data: projects } = useQuery(at.projects);
   const [form, setForm] = useState(null);
   const [busy, setBusy] = useState(false);
   useEffect(() => {
@@ -25,16 +26,14 @@ export function TaskPanel({ id }) {
     setBusy(true);
     try {
       const { title, body, ...props } = changes;
-      await patch(`/api/v2/tasks/${encodeURIComponent(id)}`, { title, body, properties: props, expectedRevision: task.revision });
-      invalidate('');
+      await patch(at.task(id), { title, body, properties: props, expectedRevision: task.revision });
       toast('İş güncellendi');
     } catch (error) { toast(error.message, { tone: 'error' }); } finally { setBusy(false); }
   }
   async function archive(value) {
     try {
-      if (value) await del(`/api/v2/tasks/${encodeURIComponent(id)}`, { query: { expectedRevision: task.revision } });
-      else await patch(`/api/v2/tasks/${encodeURIComponent(id)}`, { archived: false, expectedRevision: task.revision });
-      invalidate('');
+      if (value) await del(address(at.task(id), { expectedRevision: task.revision }));
+      else await patch(at.task(id), { archived: false, expectedRevision: task.revision });
       toast(value ? 'İş arşivlendi' : 'İş geri alındı');
       if (value) closePanel();
     } catch (error) { toast(error.message, { tone: 'error' }); }

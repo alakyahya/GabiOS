@@ -17,7 +17,6 @@ class CalendarMonthTests(unittest.TestCase):
         with patch('threading.Thread.start'):
             day_art.setup(self.store)
         api_v3.setup(self.store)
-        api_v3._month_cache.clear()
 
     def tearDown(self):
         self.store.close()

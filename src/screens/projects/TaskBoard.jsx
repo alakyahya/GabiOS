@@ -1,12 +1,13 @@
 import React, { useMemo, useState } from 'react';
 import { Plus, CalendarDays, AlertOctagon } from 'lucide-react';
-import { useQuery, invalidate, setQueryData } from '../../lib/store.js';
+import { useQuery, reload, setQueryData } from '../../lib/store.js';
+import { at } from '../../lib/data.js';
 import { patch, post } from '../../lib/api.js';
 import { useLocation, setParams } from '../../lib/router.js';
 import { TASK_STATUS, TASK_ORDER, PRIORITY } from '../../lib/labels.js';
 import { dayKey, shortDate } from '../../lib/format.js';
-import { Button, Empty, useToast, Segmented, Skeleton } from '../../ui/index.jsx';
-import { openPanel, openComposer } from '../../shell/ui-state.js';
+import { Button, useToast, Skeleton } from '../../ui/index.jsx';
+import { opens, openComposer } from '../../shell/ui-state.js';
 
 /** Kanban of tasks. Drag between columns or use the card's status menu (keyboard). */
 export function TaskBoard({ tasks, projectId, showProject = true }) {
@@ -23,19 +24,17 @@ export function TaskBoard({ tasks, projectId, showProject = true }) {
   async function move(task, status) {
     if (task.status === status) return;
     // Optimistic: the card moves immediately; a conflict reloads the board.
-    setQueryData('v2/workspace', (data) => data && { ...data, tasks: data.tasks.map((t) => (t.id === task.id ? { ...t, status } : t)) });
+    setQueryData(at.workspace, (data) => ({ ...data, tasks: data.tasks.map((t) => (t.id === task.id ? { ...t, status } : t)) }));
     try {
       await patch(`/api/v2/tasks/${task.id}`, { properties: { status }, expectedRevision: task.revision });
-      invalidate('');
     } catch (error) {
       toast(error.message, { tone: 'error' });
-      invalidate('');
+      reload(at.workspace);
     }
   }
   async function quickAdd(status, title) {
     try {
       await post('/api/v2/tasks', { title, properties: { status, project_id: projectId || '' } });
-      invalidate('');
     } catch (error) { toast(error.message, { tone: 'error' }); }
   }
   const today = dayKey();
@@ -55,7 +54,7 @@ export function TaskBoard({ tasks, projectId, showProject = true }) {
           <div className="board-cards">
             {columns[status].map((task) => (
               <article key={task.id} className="card" draggable onDragStart={() => setDragging(task)} onDragEnd={() => setDragging(null)} data-dragging={dragging?.id === task.id}>
-                <button type="button" className="card-title" onClick={() => openPanel('task', task.id)}>{task.title}</button>
+                <button type="button" className="card-title" {...opens('task', task.id)}>{task.title}</button>
                 <div className="card-meta">
                   {showProject && task.project && task.project !== 'Kişisel' && <span>{task.project}</span>}
                   {task.due_date && <span className={task.due_date < today && status !== 'done' ? 'late' : ''}><CalendarDays size={11} /> {shortDate(task.due_date)}</span>}
@@ -90,7 +89,7 @@ function QuickAdd({ onAdd }) {
 export function TaskBoardPage() {
   const location = useLocation();
   const project = location.search.get('proje') || '';
-  const { data, loading } = useQuery('v2/workspace', '/api/v2/workspace');
+  const { data, loading } = useQuery(at.workspace);
   const tasks = (data?.tasks || []).filter((t) => !project || t.project_id === project);
   const projects = data?.projects || [];
   return (

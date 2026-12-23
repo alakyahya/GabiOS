@@ -1,9 +1,10 @@
 """Kâhya: a background agent that keeps GabiOS in order.
 
 Jobs, each small and bounded per run:
-  inbox     - decides the review items the rule engine left for a human (Claude Haiku 5.5)
+  inbox     - decides the review items the rule engine left for a human (Claude Opus 5.6)
   projects  - fills empty project cards (purpose, next step, state) from recent work
-  duplicates- finds repeated valid records inside one project and keeps one
+  duplicates- finds repeated valid records inside one project and keeps one; a project is looked at again only
+              after its records changed
 
 Every change is written to steward_actions with the values before and after, so the
 interface can show what the steward did and undo any single action. It never edits
@@ -11,20 +12,22 @@ text the user wrote: only empty fields and records that nobody has decided on ye
 """
 import json
 import threading
-import time
 from datetime import datetime, timedelta, timezone
 
 from fastapi import APIRouter, Body, HTTPException
 from . import claude_client
+from .readcache import answer
 from .claude_client import ClaudeError
-from .core import now, Conflict
+from .core import now, source_time, Conflict, unpack
+from .sources import digest, words
 
 router = APIRouter(prefix='/api/steward')
 STORE = None
-MODEL = 'claude-haiku-5-5'
+MODEL = claude_client.MODEL
 STATE = {'running': False, 'job': None, 'last_run': None, 'last_error': None, 'next_run': None, 'projects_pending': 0}
 _wake = threading.Event()
 INTERVAL = 3 * 3600
+CARD_REST = timedelta(hours=24)
 
 INBOX_SYSTEM = (
     'You curate the long-term memory that AI coding agents read before working for one person. A record is '
@@ -60,7 +63,15 @@ def setup(store):
             before TEXT, after TEXT, undone_at TEXT)''')
         store.db.execute('CREATE INDEX IF NOT EXISTS steward_actions_at ON steward_actions(at)')
         store.db.commit()
+        STATE['last_run'] = store.db.execute("SELECT max(at) FROM events WHERE type='steward_run'").fetchone()[0]
+        store.watch('steward_actions')
     threading.Thread(target=worker, name='steward', daemon=True).start()
+
+
+def tell(**changes):
+    """What the steward is doing; an open page hears about it."""
+    STATE.update(changes)
+    STORE.changed('steward')
 
 
 def settings():
@@ -72,11 +83,13 @@ def settings():
 
 
 def log(job, note, action, reason, before, after):
+    """Keep what was done so that it can be undone; the number of the entry."""
     with STORE.lock:
-        STORE.db.execute('INSERT INTO steward_actions(at,job,target_id,target_title,action,reason,before,after) VALUES(?,?,?,?,?,?,?,?)',
+        entry = STORE.db.execute('INSERT INTO steward_actions(at,job,target_id,target_title,action,reason,before,after) VALUES(?,?,?,?,?,?,?,?)',
                          (now(), job, note['id'], note.get('title', '')[:160], action, reason[:400],
-                          json.dumps(before, ensure_ascii=False), json.dumps(after, ensure_ascii=False)))
+                          json.dumps(before, ensure_ascii=False), json.dumps(after, ensure_ascii=False))).lastrowid
         STORE.db.commit()
+        return entry
 
 
 def put(note_id, changes, reason):
@@ -88,9 +101,8 @@ def put(note_id, changes, reason):
 
 # ---- jobs -------------------------------------------------------------------------
 def inbox_job(limit=20):
-    notes = [n for n in STORE.all_notes() if n.get('status') == 'İncelemede' and not n.get('entity_type') and not n.get('archived')
-             and not n.get('superseded_by') and not n.get('excluded_curation') and not n.get('triage_locked')
-             and n.get('reviewed_by') not in ('user', 'steward')][:limit]
+    notes = [STORE.note(n['id']) for n in [n for n in STORE.records(archived=False) if n.get('status') == 'İncelemede' and not n.get('entity_type')
+             and not n.get('archived') and not n.get('triage_locked') and n.get('reviewed_by') not in ('user', 'steward')][:limit]]
     if not notes:
         return 0
     payload = [{'id': n['id'], 'project': n.get('project'), 'title': n.get('title', '')[:160], 'text': (n.get('quote') or n.get('body', ''))[:900],
@@ -137,9 +149,10 @@ def folder_snapshot(path):
 
 def project_job(limit=6):
     """Fill empty project cards and keep the steward's own cards current as work moves on."""
-    from .api_v3 import project_stats
+    from .projects import stats as project_stats
     stats = project_stats()['projects']
-    projects = [n for n in STORE.summary_notes() if n.get('entity_type') == 'project' and not n.get('archived')]
+    projects = [n for n in STORE.records() if n.get('entity_type') == 'project' and not n.get('archived')]
+    rested = (datetime.now(timezone.utc) - CARD_REST).isoformat()
 
     def due(project):
         props = project.get('properties') or {}
@@ -148,29 +161,31 @@ def project_job(limit=6):
             return False
         if not props.get('purpose'):
             return True
-        filled = props.get('filled') or {}
-        # Only cards the steward wrote, and only when there was activity after it wrote them.
-        return bool(filled) and (info.get('last_activity') or '') > (filled.get('at') or '')
+        # Only cards the steward wrote, only when there was activity after it wrote them, and each at most once a day:
+        # a project that is being worked on always has newer activity.
+        written = (props.get('filled') or {}).get('at') or ''
+        return bool(props.get('filled')) and written < rested and (info.get('last_activity') or '') > written
 
     todo = sorted((p for p in projects if due(p)), key=lambda p: stats.get(p['title'], {}).get('last_activity') or '', reverse=True)
-    STATE['projects_pending'] = max(0, len(todo) - limit)
+    tell(projects_pending=max(0, len(todo) - limit))
     changed = 0
     for project in todo[:limit]:
         info = stats.get(project['title'], {})
         db = STORE.reader()
-        rows = db.execute('select title,messages,created from conversations where project=? order by updated desc limit 12', (project['title'],)).fetchall()
+        # What the person said tells more than the orders their scripts gave. Every agent writes its times in its own form, so the newest
+        # are not found by their letters.
+        rows = db.execute("""select hash,title,last_at,held='person' own from conversations join conversation_links using(agent,session_id)
+            where conversations.project=?""", (project['title'],)).fetchall()
         sessions = []
-        for r in rows:
-            try:
-                turns = [t for t in json.loads(r['messages'] or '[]') if t.get('role') == 'user']
-            except ValueError:
-                turns = []
-            sessions.append({'title': (r['title'] or '')[:120], 'opening': (turns[0].get('text', '') if turns else '')[:400],
-                             'latest_request': (turns[-1].get('text', '') if len(turns) > 1 else '')[:300]})
+        for r in sorted(rows, key=lambda r: (r['own'], source_time(r['last_at'])), reverse=True)[:12]:
+            messages = db.execute('select messages from conversations where hash=?', (r['hash'],)).fetchone()
+            mine = words(unpack(messages[0])) if messages else []
+            mine = mine or ['']
+            sessions.append({'title': (r['title'] or '')[:120], 'opening': mine[0][:400], 'latest_request': mine[-1][:300] if len(mine) > 1 else ''})
         props = dict(project.get('properties') or {})
         filled = props.get('filled') or {}
         prompt = json.dumps({'project': project['title'], 'today': datetime.now(timezone.utc).date().isoformat(),
-                             'last_activity': info.get('last_activity'), 'folder': folder_snapshot(props.get('folder') or info.get('folder')),
+                             'last_activity': info.get('last_activity'), 'folder': folder_snapshot(info.get('folder')),
                              'sessions': sessions, 'current_card': {k: props.get(k, '') for k in ('purpose', 'next_step', 'state')}}, ensure_ascii=False)
         card, _ = claude_client.ask_json(prompt, PROJECT_SYSTEM, MODEL)
         before = {k: props.get(k, '') for k in ('purpose', 'next_step', 'state')}
@@ -190,7 +205,7 @@ def project_job(limit=6):
             # Nothing changed, but remember that the card was checked against this activity.
             put(project['id'], {'properties': {**props, 'filled': new_filled, 'filled_by': props.get('filled_by') or 'Kâhya'}}, 'Proje kartı kontrol edildi; değişiklik yok.')
             continue
-        reason = 'Proje kartı son hareketlere göre güncellendi.' if props.get('purpose') else 'Proje kartı konuşmalardan ve klasörden dolduruldu.'
+        reason = 'Proje kartı son hareketlere göre güncellendi.' if props.get('purpose') else 'Proje kartı konuşmalardan dolduruldu.'
         try:
             put(project['id'], {'properties': {**props, **updates, 'filled_by': 'Kâhya', 'filled': new_filled}}, reason)
         except (Conflict, KeyError):
@@ -201,22 +216,24 @@ def project_job(limit=6):
 
 
 def duplicate_job():
-    notes = [n for n in STORE.summary_notes() if not n.get('entity_type') and n.get('status') == 'Geçerli'
-             and not n.get('superseded_by') and not n.get('archived') and not n.get('excluded_curation')]
+    """One project per run, the one with the most records first. Asking about records that did not change costs money for nothing."""
     by_project = {}
-    for n in notes:
-        by_project.setdefault(n.get('project', ''), []).append(n)
-    candidates = sorted((p for p, items in by_project.items() if len(items) >= 4), key=lambda p: -len(by_project[p]))
-    if not candidates:
-        return 0
-    # One project per run, rotating so every project is checked over time.
-    cursor = STORE.base / 'steward-cursor.txt'
+    for n in STORE.records(archived=False):
+        if not n.get('entity_type') and n.get('status') == 'Geçerli' and not n.get('archived'):
+            by_project.setdefault(n.get('project', ''), []).append(n)
+    memo = STORE.base / 'steward-checked.json'
     try:
-        index = int(cursor.read_text()) % len(candidates)
+        checked = json.loads(memo.read_text(encoding='utf-8'))
     except (OSError, ValueError):
-        index = 0
-    cursor.write_text(str(index + 1))
-    project = candidates[index]
+        checked = {}
+
+    def content(items):
+        return digest(json.dumps(sorted([n['id'], n['title'][:140], n.get('body', '')[:300]] for n in items), ensure_ascii=False))
+
+    due = [p for p, items in by_project.items() if len(items) >= 4 and checked.get(p) != content(items[:80])]
+    if not due:
+        return 0
+    project = max(due, key=lambda p: len(by_project[p]))
     items = by_project[project][:80]
     payload = [{'id': n['id'], 'title': n['title'][:140], 'text': n.get('body', '')[:300], 'sources': n.get('sources_total', 0)} for n in items]
     result, _ = claude_client.ask_json(json.dumps({'project': project, 'records': payload}, ensure_ascii=False), DUPLICATE_SYSTEM, MODEL)
@@ -236,7 +253,10 @@ def duplicate_job():
             except (Conflict, KeyError):
                 continue
             log('duplicates', note, 'merge', reason, {'superseded_by': None}, {'superseded_by': keep})
+            del ids[drop]
             changed += 1
+    checked = {**{p: mark for p, mark in checked.items() if p in by_project}, project: content(ids.values())}
+    memo.write_text(json.dumps(checked, ensure_ascii=False), encoding='utf-8')
     return changed
 
 
@@ -245,12 +265,12 @@ JOBS = (('inbox', inbox_job), ('projects', project_job), ('duplicates', duplicat
 
 def run_once(only=None):
     summary = {}
-    STATE['running'] = True
+    tell(running=True)
     try:
         for name, job in JOBS:
             if only and name != only:
                 continue
-            STATE['job'] = name
+            tell(job=name)
             try:
                 summary[name] = job()
             except ClaudeError as error:
@@ -262,7 +282,7 @@ def run_once(only=None):
         STORE.event('steward_run', summary)
         return summary
     finally:
-        STATE.update(running=False, job=None)
+        tell(running=False, job=None)
 
 
 def worker():
@@ -273,22 +293,26 @@ def worker():
             try:
                 run_once()
             except Exception as error:  # noqa: BLE001 - the steward must outlive any single failure
-                STATE['last_error'] = str(error)[:300]
-                STATE['running'] = False
+                tell(last_error=str(error)[:300], running=False)
         # While cards are still waiting, come back soon instead of after the full interval.
         pause = 900 if STATE.get('projects_pending') else INTERVAL
-        STATE['next_run'] = (datetime.now(timezone.utc) + timedelta(seconds=pause)).isoformat()
+        tell(next_run=(datetime.now(timezone.utc) + timedelta(seconds=pause)).isoformat())
         _wake.wait(pause)
 
 
 # ---- API --------------------------------------------------------------------------
 @router.get('')
-def overview(limit: int = 80):
-    with STORE.lock:
-        rows = [dict(r) for r in STORE.db.execute('SELECT * FROM steward_actions ORDER BY id DESC LIMIT ?', (max(1, min(limit, 300)),))]
-        counts = {r[0]: r[1] for r in STORE.db.execute('SELECT action,count(*) FROM steward_actions WHERE undone_at IS NULL GROUP BY action')}
+def overview_answer(limit: int = 80):
+    return answer(STORE, ('steward', limit), ('steward_actions', 'steward', 'drawing'), lambda: overview(limit))
+
+
+def overview(limit=80):
+    db = STORE.reader()
+    rows = [dict(r) for r in db.execute('SELECT * FROM steward_actions ORDER BY id DESC LIMIT ?', (max(1, min(limit, 300)),))]
+    counts = {r[0]: r[1] for r in db.execute('SELECT action,count(*) FROM steward_actions WHERE undone_at IS NULL GROUP BY action')}
     for r in rows:
         r['before'] = json.loads(r['before'] or '{}')
+        r['before'].pop('undo', None)  # everything it takes to undo this can be long, and only undo() needs it
         r['after'] = json.loads(r['after'] or '{}')
     return {'state': {**STATE, 'auto': settings().get('auto'), 'model': MODEL, 'interval_hours': INTERVAL // 3600}, 'claude': claude_client.status(), 'counts': counts, 'actions': rows}
 
@@ -309,6 +333,7 @@ def update(data: dict = Body(...)):
     if 'auto' in data:
         current['auto'] = bool(data['auto'])
     (STORE.base / 'steward-settings.json').write_text(json.dumps(current), encoding='utf-8')
+    STORE.changed('steward')
     return overview(1)['state']
 
 
@@ -323,7 +348,11 @@ def undo(action_id: int):
     before = json.loads(row['before'] or '{}')
     try:
         note = STORE.note(row['target_id'])
-        if row['action'] == 'fill_project':
+        if before.get('undo'):
+            from .projects import take_back
+            take_back(before['undo'])
+            changes = {}
+        elif row['action'] == 'fill_project':
             props = dict(note.get('properties') or {})
             for key, value in before.items():
                 props[key] = value
@@ -334,7 +363,8 @@ def undo(action_id: int):
             changes = {'properties': props}
         else:
             changes = {**before, 'triage_locked': True}
-        put(row['target_id'], changes, 'Kâhya işlemi kullanıcı tarafından geri alındı.')
+        if changes:
+            put(row['target_id'], changes, 'Kâhya işlemi kullanıcı tarafından geri alındı.')
     except KeyError:
         raise HTTPException(404, 'Kayıt artık yok.')
     except Conflict as error:

@@ -1,19 +1,55 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { ArrowLeft, Search, Copy, FileStack, BookmarkPlus, ChevronDown } from 'lucide-react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { ArrowLeft, Search, Copy, FileStack, BookmarkPlus, ChevronDown, FolderInput } from 'lucide-react';
 import { useQuery } from '../../lib/store.js';
+import { at } from '../../lib/data.js';
 import { Link, useLocation } from '../../lib/router.js';
 import { fullDate, time, shortDate, num, dayKey } from '../../lib/format.js';
 import { Agent, Prose, Skeleton, ErrorNotice, IconButton, Badge, Button, useToast, useDebounced } from '../../ui/index.jsx';
 import { openComposer } from '../../shell/ui-state.js';
-import { agentKey } from '../../lib/labels.js';
+import { agentKey, whyThere } from '../../lib/labels.js';
+import { ChooseProject, moveConversations } from '../projects/ChooseProject.jsx';
 
 const PAGE = 60;
+
+/** The project of the conversation, why it is that one, and the way to say that it is another. */
+function ItsProject({ conversation: { hash, project, project_rule: rule } }) {
+  const toast = useToast();
+  const button = useRef(null);
+  const [open, setOpen] = useState(false);
+  const close = useCallback(() => setOpen(false), []);
+  return (
+    <span className="its-project">
+      {project ? <Link to={`/arsiv?proje=${encodeURIComponent(project)}`} className="link">{project}</Link> : <span>Projesiz</span>}
+      <span ref={button}><IconButton icon={FolderInput} label="Projesini değiştir" aria-expanded={open} onClick={() => setOpen((o) => !o)} /></span>
+      <ChooseProject anchor={button.current} open={open} onClose={close} current={project} none fresh note={whyThere(rule, project)}
+        onPick={(choice) => { close(); moveConversations(() => [hash], choice, toast); }} />
+    </span>
+  );
+}
+
+/** A message as it was written. What the agent put around the person's words, or a program wrote alone, stays folded. */
+function Message({ turn, search }) {
+  const cut = (text) => (text.length > 12000 ? `${text.slice(0, 12000)}\n\n… (mesajın kalanı ${num(text.length - 12000)} karakter)` : text);
+  const style = turn.role === 'user' ? 'prose user-text' : 'prose';
+  if (turn.said === undefined) return <Prose text={cut(turn.text)} className={style} />;
+  return (
+    <>
+      {turn.said && <Prose text={cut(turn.said)} className={style} />}
+      <details className="turn-rest" open={Boolean(search) || undefined}>
+        <summary>{turn.said ? 'Ajanın eklediği metinle birlikte göster' : 'Metni göster'}</summary>
+        <Prose text={cut(turn.text)} className={style} />
+      </details>
+    </>
+  );
+}
+const speaker = (turn, { agent, held }) => (turn.role !== 'user' ? agent : turn.said === '' ? 'Otomatik mesaj'
+  : held === 'program' || turn.source_origin?.kind === 'agent_task' ? 'Otomatik görev' : 'Sen');
 
 export function ConversationPage({ hash }) {
   const location = useLocation();
   const target = Number(location.search.get('tur') ?? -1);
   const toast = useToast();
-  const { data, loading, error, reload } = useQuery(`conversations/${hash}`, `/api/conversations/${hash}`, { timeout: 30000 });
+  const { data, loading, error, reload } = useQuery(at.conversation(hash), { keepPrevious: false });
   const [filter, setFilter] = useState('');
   const q = useDebounced(filter.trim().toLocaleLowerCase('tr-TR'), 200);
   const [windowStart, setWindowStart] = useState(null);
@@ -32,7 +68,7 @@ export function ConversationPage({ hash }) {
   if (loading) return <div className="page narrow"><Skeleton rows={8} /></div>;
   if (error) return <div className="page narrow"><ErrorNotice error={error} onRetry={reload} /></div>;
   if (!data) return null;
-  const users = turns.filter((t) => t.role === 'user').length;
+  const users = turns.filter((t) => speaker(t, data) === 'Sen').length;
   const first = turns.find((t) => t.time)?.time;
   const last = [...turns].reverse().find((t) => t.time)?.time;
   return (
@@ -42,12 +78,12 @@ export function ConversationPage({ hash }) {
         <h1 style={{ fontSize: 'var(--t-xl)' }}>{data.title || 'Konuşma'}</h1>
         <div className="project-facts">
           <Agent name={data.agent} solid />
-          {data.project && <Link to={`/arsiv?proje=${encodeURIComponent(data.project)}`} className="link">{data.project}</Link>}
-          <span>{num(turns.length)} mesaj · {num(users)} senden</span>
+          <ItsProject conversation={data} />
+          <span>{num(turns.length)} mesaj{users ? ` · ${num(users)} senden` : ''}</span>
           {first && <span>{fullDate(first)}{last && dayKey(last) !== dayKey(first) ? ` → ${shortDate(last)}` : ''}</span>}
-          {!data.complete && <Badge tone="warn" title="Kaynak dosyada okunamayan satırlar vardı">Kısmi kaynak</Badge>}
+          {!data.complete && <Badge tone="warn" title="Bu kaynak konuşmanın tamamını içermeyebilir">Kısmi kaynak</Badge>}
         </div>
-        {data.cwd && <span className="mono muted" style={{ overflowWrap: 'anywhere' }}>{data.cwd}</span>}
+        {data.cwd && <span className="mono muted" style={{ overflowWrap: 'anywhere' }}>{data.cwd.replace(/^\\\\\?\\/, '')}</span>}
       </header>
       <div className="reader-tools">
         <div className="search-input" style={{ flex: 1 }}>
@@ -61,16 +97,16 @@ export function ConversationPage({ hash }) {
         {visible.map(([index, turn]) => (
           <li key={index} id={`turn-${index}`} className={`turn ${turn.role}`} data-agent={turn.role === 'assistant' ? agentKey(data.agent) : 'self'} data-target={index === target}>
             <div className="turn-head">
-              <span className="turn-who">{turn.role === 'user' ? (turn.source_origin?.kind === 'agent_task' ? 'Otomatik görev' : 'Sen') : data.agent}</span>
+              <span className="turn-who">{speaker(turn, data)}</span>
               <span className="turn-time tnum" title={fullDate(turn.time)}>{time(turn.time)}</span>
               <span className="rid">#{index}</span>
               <span className="turn-actions">
                 <IconButton icon={Copy} label="Metni kopyala" onClick={async () => { try { await navigator.clipboard.writeText(turn.text); toast('Kopyalandı'); } catch { toast('Kopyalanamadı', { tone: 'error' }); } }} />
-                {turn.role === 'user' && <IconButton icon={BookmarkPlus} label="Bundan hafıza kaydı oluştur" onClick={() => openComposer('record', { title: turn.text.slice(0, 100), body: turn.text, project: data.project || 'Genel' })} />}
+                {turn.role === 'user' && <IconButton icon={BookmarkPlus} label="Bundan hafıza kaydı oluştur" onClick={() => openComposer('record', { title: (turn.said || turn.text).slice(0, 100), body: turn.said || turn.text, project: data.project || 'Genel' })} />}
               </span>
             </div>
-            {turn.attachments?.length > 0 && <span className="muted" style={{ fontSize: 12 }}><FileStack size={12} /> {turn.attachments.length} ek</span>}
-            <Prose text={turn.text.length > 12000 ? `${turn.text.slice(0, 12000)}\n\n… (mesajın kalanı ${num(turn.text.length - 12000)} karakter)` : turn.text} className={turn.role === 'user' ? 'prose user-text' : 'prose'} />
+            {turn.attachments?.length > 0 && <span className="turn-files"><FileStack aria-hidden="true" /> {turn.attachments.length} ek</span>}
+            <Message turn={turn} search={q} />
           </li>
         ))}
       </ol>

@@ -25,7 +25,7 @@ export function Inspector({ panel }) {
     record: <RecordPanel id={panel.id} />,
     task: <TaskPanel id={panel.id} />,
     person: <PersonPanel id={panel.id} />,
-    file: <FilePanel path={panel.id} />,
+    file: <FilePanel file={panel.id} />,
     day: <DayPanel day={panel.id} />,
   }[panel.type];
   return (

@@ -1,9 +1,10 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Search, Sun, FolderKanban, Library, Archive, Activity, Plus, FileText, MessageSquare, User, CheckSquare, BookOpen, Folder,
-  Moon, Inbox, Network, HardDrive, Bot, Wand2, CornerDownLeft, ArrowUpDown, Calendar,
+  Moon, Inbox, Network, HardDrive, Bot, ListFilter, CornerDownLeft, ArrowUpDown, Calendar,
 } from 'lucide-react';
-import { useQuery, invalidate } from '../lib/store.js';
+import { useQuery } from '../lib/store.js';
+import { at } from '../lib/data.js';
 import { post } from '../lib/api.js';
 import { navigate } from '../lib/router.js';
 import { dayKey, shortDate } from '../lib/format.js';
@@ -12,7 +13,9 @@ import { closePalette, openComposer, openPanel } from './ui-state.js';
 import { setPrefs, effectiveTheme, usePrefs } from './prefs.js';
 
 const KIND_ICON = { record: FileText, conversation: MessageSquare, person: User, task: CheckSquare, journal: BookOpen, project: Folder, file: FileText };
-const KIND_LABEL = { record: 'Hafıza kaydı', conversation: 'Konuşma', person: 'Kişi', task: 'İş', journal: 'Günlük', project: 'Proje', file: 'Dosya' };
+const KINDS = ['record', 'project', 'task', 'person', 'journal', 'conversation', 'file'];
+const KIND_LABEL = { record: 'Hafıza kayıtları', conversation: 'Konuşmalar', person: 'Kişiler', task: 'İşler', journal: 'Günlük', project: 'Projeler', file: 'Dosyalar' };
+const folderOf = (path) => path.split(/[\\/]/).slice(-4, -1).join(' › ');
 
 export function CommandPalette() {
   const toast = useToast();
@@ -21,8 +24,8 @@ export function CommandPalette() {
   const [active, setActive] = useState(0);
   const listRef = useRef(null);
   const dialogRef = useRef(null);
-  const q = useDebounced(query.trim(), 220);
-  const { data: results, refreshing } = useQuery(q.length > 1 ? `v2/search?q=${q}` : null, '/api/v2/search', { query: { q, limit: 24 } });
+  const q = useDebounced(query.trim(), 90);
+  const { data: results, refreshing } = useQuery(q.length > 1 ? at.search(q) : null);
 
   useEffect(() => {
     const dialog = dialogRef.current;
@@ -52,9 +55,8 @@ export function CommandPalette() {
       { group: 'Oluştur', icon: BookOpen, label: 'Bugüne günlük notu', run: () => openComposer('journal') },
       { group: 'Oluştur', icon: User, label: 'Yeni kişi', run: () => openComposer('person') },
       { group: 'Eylem', icon: dark ? Sun : Moon, label: dark ? 'Açık temaya geç' : 'Koyu temaya geç', run: () => setPrefs({ theme: dark ? 'light' : 'dark' }) },
-      { group: 'Eylem', icon: Wand2, label: 'Gelen kutusunu yeniden ayıkla', run: async () => {
+      { group: 'Eylem', icon: ListFilter, label: 'Gelen kutusunu yeniden ayıkla', run: async () => {
         const r = await post('/api/v3/triage/run');
-        invalidate('');
         toast(r.pending ? `${r.pending} aday ayıklandı: ${r.approve || 0} onay, ${r.dismiss || 0} arşiv, ${r.review || 0} sana kaldı` : 'Ayıklanacak yeni aday yok');
       } },
     ];
@@ -62,13 +64,18 @@ export function CommandPalette() {
     return needle ? all.filter((c) => c.label.toLocaleLowerCase('tr-TR').includes(needle)) : all;
   }, [query, prefs.theme, toast]);
 
-  const order = { record: 0, project: 1, task: 2, person: 3, journal: 4, conversation: 5, file: 6 };
-  const ranked = [...(q.length > 1 ? results?.items || [] : [])].sort((a, b) => (order[a.kind] ?? 9) - (order[b.kind] ?? 9) || b.score - a.score);
+  // Grouped by kind; the kind with the best match comes first.
+  const found = q.length > 1 ? results?.items || [] : [];
+  const best = (kind) => Math.max(...found.filter((item) => item.kind === kind).map((item) => item.score));
+  const order = Object.fromEntries(KINDS.map((kind, n) => [kind, best(kind) - n / 1000]));
+  const ranked = [...found].sort((a, b) => order[b.kind] - order[a.kind] || b.score - a.score);
   const searchRows = ranked.map((item) => ({
-    group: 'Sonuçlar',
+    group: KIND_LABEL[item.kind],
     icon: KIND_ICON[item.kind] || FileText,
     label: item.title,
-    sub: [KIND_LABEL[item.kind], item.project, item.agent, item.kind === 'conversation' && item.created ? shortDate(item.created) : null].filter(Boolean).join(' · '),
+    sub: (item.kind === 'file' ? [folderOf(item.path)]
+      : item.kind === 'conversation' ? [item.project, item.agent, item.created && shortDate(item.created), item.matches > 1 && `${item.matches} mesajda`]
+        : [item.kind !== 'project' && item.project]).filter(Boolean).join(' · '),
     preview: item.preview,
     run: () => {
       if (item.kind === 'record') openPanel('record', item.id);
@@ -77,7 +84,7 @@ export function CommandPalette() {
       else if (item.kind === 'project') navigate(`/projeler/${item.id}`);
       else if (item.kind === 'journal') navigate(`/gun/${item.event_date || dayKey()}`);
       else if (item.kind === 'conversation') navigate(`/arsiv/konusma/${item.conversation}?tur=${item.turn}`);
-      else if (item.kind === 'file') openPanel('file', item.path);
+      else if (item.kind === 'file') openPanel('file', item.id);
     },
   }));
   const rows = [...searchRows, ...commands.slice(0, q.length > 1 ? 6 : commands.length)];
@@ -122,7 +129,7 @@ export function CommandPalette() {
                 <row.icon aria-hidden="true" />
                 <span className="item-main">
                   <span className="item-title">{row.label}</span>
-                  {(row.sub || row.preview) && <span className="item-sub">{row.sub}{row.preview ? ` — ${row.preview}` : ''}</span>}
+                  {(row.sub || row.preview) && <span className="item-sub">{[row.sub, row.preview].filter(Boolean).join(' — ')}</span>}
                 </span>
                 {index === active && <CornerDownLeft size={14} className="muted" />}
               </button>

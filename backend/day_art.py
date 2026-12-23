@@ -1,29 +1,30 @@
-"""One illustration per day, drawn from what actually happened that day.
+"""One moving illustration per day, drawn from what actually happened that day.
 
-Claude Haiku 5.5 reads the day's real activity and writes a short drawing plan;
-Claude Sonnet 5.5 turns the plan into a standalone SVG. Calls go through
+Claude Opus 5.6 reads the day's real activity and writes a short drawing plan, then turns the plan
+into a standalone SVG that moves like a GIF (SMIL animation, so it stays sharp and small). Calls go through
 claude_client: the API key when it has credit, otherwise the signed-in Claude session.
 Drawings are sanitized and served as images (scripts in an <img> SVG never run).
 """
+import gzip
 import json
 import re
+import statistics
 import threading
-import time
+import xml.etree.ElementTree as ElementTree
 from datetime import date, datetime, timedelta, timezone
-from pathlib import Path
-from zoneinfo import ZoneInfo
 
-from fastapi import APIRouter, Body, HTTPException
+from fastapi import APIRouter, Body, HTTPException, Query
 from fastapi.responses import Response
-from . import claude_client
+from . import art_batch, art_film, claude_client
+from .calendar_index import message_days
 from .claude_client import ClaudeError
+from .core import ISTANBUL as TZ
+from .readcache import answer, remember
 
 router = APIRouter(prefix='/api/day-art')
 STORE = None
-TZ = ZoneInfo('Europe/Istanbul')
-PLANNER = 'claude-haiku-5-5'
-ILLUSTRATOR = 'claude-sonnet-5-5'
-STATE = {'running': False, 'current': None, 'queue': [], 'last_error': None, 'available': None}
+MODEL = claude_client.MODEL
+STATE = {'running': False, 'current': None, 'queue': [], 'last_error': None, 'available': None, 'failures': 0}
 _queue_lock = threading.Lock()
 _wake = threading.Event()
 
@@ -56,7 +57,17 @@ PLAN_SYSTEM = (
     '"subject": "the main subject in a few English words", '
     '"scene": "detailed English brief for an illustrator: subject, composition, point of view, foreground/background, '
     'light, texture and how the chosen style should look", '
+    '"motion": "what moves in the picture and how, in one or two English sentences, telling the same story as the '
+    'scene in a manner that suits the style. A seamless loop is lovely when it comes naturally, but never force one: a small '
+    'moment that plays out and starts over, or plays once and rests, is just as good", '
     '"palette": ["#rrggbb", "#rrggbb", "#rrggbb", "#rrggbb", "#rrggbb"], "mood": "one of: ' + MOODS + '"}'
+)
+
+# Added when one request plans several days (the bulk redraw).
+SEVERAL_DAYS = (
+    ' This request holds several days, each under its own date. Answer with one JSON array that has one such object per day, in the '
+    'given order, each with the additional key "day" ("YYYY-MM-DD"). Read every day separately and on its own terms; the drawings of '
+    'this request must differ from each other as clearly as from the earlier ones.'
 )
 
 DRAW_SYSTEM = (
@@ -64,7 +75,17 @@ DRAW_SYSTEM = (
     'Return exactly one complete <svg> element and nothing else: no markdown fences, no commentary. '
     'Requirements: xmlns="http://www.w3.org/2000/svg", viewBox="0 0 1200 800", no width/height attributes, no <script>, '
     'no event attributes, no <foreignObject>, no <image>, no external references or fonts, no <text>. '
-    'Use only shapes, paths, gradients, patterns and filters defined inline. Keep it under 60 KB. '
+    'Use only shapes, paths, gradients, patterns and filters defined inline. Aim for a rich, finished picture of 15 to 45 KB. '
+    'The picture moves like a well-made GIF: animate it with SMIL only (<animate>, <animateTransform>, <animateMotion>), no <style> and no CSS. '
+    'Follow the motion in the brief. When it suits the scene, let the picture loop: choose one loop of 6, 8 or 10 seconds for the whole picture, '
+    'give every repeating animation (repeatCount="indefinite") a dur that divides that loop evenly (in an 8 second loop: 8s, 4s or 2s), and let each '
+    'end where it began, so the loop has no seam. Do not force a loop: when the moment is better told once, use no repeatCount anywhere, finish '
+    'within 8 seconds and hold the last frame (fill="freeze"). '
+    'Give the main subject a clear, meaningful movement and let two to six smaller details move quietly; keep the rest still. '
+    'Never flash, flicker or shake. Animate transform, opacity, positions, path data of equal structure or stroke-dashoffset; never animate '
+    'a filter or anything under a filter, since that is slow to paint. '
+    'To move an element that already has a transform, wrap it in a <g> and animate the group. '
+    'With every animation removed, the same file must still be a complete, well-composed picture. '
     'Fill the whole canvas. Follow the given art direction faithfully, including its characteristic shapes, line, '
     'texture and colour handling, instead of falling back to a generic flat illustration. No letters, numbers, logos '
     'or UI screenshots; never draw code or chat bubbles.'
@@ -85,8 +106,17 @@ def setup(store):
         # Jobs interrupted by a restart are retried rather than left "drawing" forever.
         store.db.execute("UPDATE day_art SET status=CASE WHEN svg<>'' THEN 'ready' ELSE 'empty' END WHERE status IN ('queued','planning','drawing')")
         store.db.commit()
+        store.watch('day_art')
+    claude_client.on_change = lambda: store.changed('drawing')
     STATE['available'] = bool(claude_client.routes())
     threading.Thread(target=worker, name='day-art', daemon=True).start()
+
+
+def tell(**changes):
+    """What the drawing worker is doing; open pages hear about it."""
+    if any(STATE.get(key) != value for key, value in changes.items()):
+        STATE.update(changes)
+        STORE.changed('drawing')
 
 
 # ---- Claude ---------------------------------------------------------------------
@@ -95,16 +125,20 @@ def run_claude(prompt, system, model, effort='medium', timeout=600):
 
 
 # ---- Day context ----------------------------------------------------------------
+def _style_of(day, title, plan):
+    return {'day': day, 'title': title, 'style': plan.get('style') or 'flat editorial illustration',
+            'subject': plan.get('subject') or (plan.get('scene') or '')[:140], 'palette': plan.get('palette', [])}
+
+
 def recent_drawings(day, limit=12):
     """The latest finished plans other than this day, newest first, so the planner can steer away from them."""
     rows = STORE.reader().execute("SELECT day,title,plan FROM day_art WHERE svg<>'' AND day<>? ORDER BY updated DESC LIMIT ?",
                                   (day, limit)).fetchall()
-    result = []
-    for r in rows:
-        plan = json.loads(r['plan']) if r['plan'] else {}
-        result.append({'day': r['day'], 'title': r['title'], 'style': plan.get('style') or 'flat editorial illustration',
-                       'subject': plan.get('subject') or (plan.get('scene') or '')[:140], 'palette': plan.get('palette', [])})
-    return result
+    return [_style_of(r['day'], r['title'], json.loads(r['plan']) if r['plan'] else {}) for r in rows]
+
+
+def _list_of(recent):
+    return '\n'.join(f'- {r["day"]} "{r["title"]}": {r["style"]}; {r["subject"]}; palette {" ".join(r["palette"][:5])}' for r in recent)
 
 
 def _words(text):
@@ -147,6 +181,11 @@ def day_context(day):
         if j.get('body'):
             lines.append('Günlük notu: ' + j['body'][:700])
     activity = bool(work or decisions or done or summary.get('journal', {}).get('items'))
+    if not activity:
+        # Some old days were drawn from records that no longer exist; the first drawing's own words are what is left of them.
+        old = row(day)
+        if old and old['svg']:
+            lines.append(f'Bu günün kayıtları artık yok. O gün için yapılmış ilk çizimin adı: {old["title"]}. Açıklaması: {old["caption"]}')
     return '\n'.join(lines), activity
 
 
@@ -164,16 +203,32 @@ def sanitize(svg):
         svg = svg.replace('<svg', '<svg viewBox="0 0 1200 800"', 1)
     if 'xmlns=' not in svg[:400]:
         svg = svg.replace('<svg', '<svg xmlns="http://www.w3.org/2000/svg"', 1)
+    # An animation may not write a link that the rule above has just removed.
+    svg = re.sub(r'<(animate\w*|set)\b[^>]*attributeName\s*=\s*["\'](?:xlink:)?href["\'][^>]*?(/>|>[\s\S]*?</\1>)', '', svg, flags=re.I)
     if len(svg) > 400_000:
         raise ClaudeError('Çizim çok büyük çıktı.')
+    try:
+        # A browser shows nothing at all for a malformed SVG image, so it must never replace a good one.
+        ElementTree.fromstring(svg)
+    except ElementTree.ParseError as error:
+        raise ClaudeError(f'Çizim bozuk bir SVG çıktı: {error}')
     return svg
+
+
+def still(svg):
+    """The same drawing without its animations: calendar pages show dozens at once, and some people prefer no motion."""
+    svg = re.sub(r'<(animate\w*|set)\b[^>]*/>', '', svg)
+    return re.sub(r'<(animate\w*|set)\b[^>]*>[\s\S]*?</\1>', '', svg)
 
 
 def parse_plan(text):
     match = re.search(r'\{[\s\S]*\}', text)
     if not match:
         raise ClaudeError('Çizim planı okunamadı.')
-    plan = json.loads(match.group(0))
+    return check_plan(json.loads(match.group(0)))
+
+
+def check_plan(plan):
     for key in ('title', 'caption', 'scene'):
         if not isinstance(plan.get(key), str) or not plan[key].strip():
             raise ClaudeError('Çizim planı eksik.')
@@ -202,49 +257,98 @@ def set_status(day, status, **fields):
         cols = ', '.join(f'{k}=?' for k in fields)
         STORE.db.execute(f'UPDATE day_art SET status=?, updated=?{", " + cols if cols else ""} WHERE day=?', (status, stamp, *fields.values(), day))
         STORE.db.commit()
-    STORE.revision += 1
+
+
+def draw_prompt(day, plan):
+    return (f'Day: {day}\nTitle (do not write it): {plan["title"]}\n'
+            f'Art direction: {plan.get("style") or "your own choice, anything but a generic flat illustration"}\n'
+            f'Brief: {plan["scene"]}\n'
+            f'Motion: {plan.get("motion") or "your choice: a short movement that brings the main subject to life"}\n'
+            f'Mood: {plan.get("mood", "")}\nPalette: {", ".join(plan["palette"]) or "choose a distinctive palette that suits the style"}\n'
+            'Draw it now.')
+
+
+def plan_days(days, planned=()):
+    """One plan per day, all in one request. `planned` are plans still waiting for their drawing. Returns ({day: plan}, cost)."""
+    contexts = {day: day_context(day)[0] for day in days}
+    recent = [_style_of(d, p['title'], p) for d, p in planned] + [r for r in recent_drawings('', 40) if r['day'] not in days]
+    plans, cost, notes = {}, 0.0, ''
+    for _ in range(2):  # one second attempt, only for the days whose plan repeats another
+        todo = [d for d in days if d not in plans]
+        seen = [_style_of(d, p['title'], p) for d, p in plans.items()] + recent
+        brief = '\n\n'.join(f'=== {d} ===\n{contexts[d]}' for d in todo)
+        if seen:
+            brief += '\n\nEarlier drawings (every new one must differ from all of them):\n' + _list_of(seen[:40])
+        text, spent = run_claude(brief + notes, PLAN_SYSTEM + SEVERAL_DAYS, MODEL, timeout=600)
+        cost += spent
+        match = re.search(r'\[[\s\S]*\]', text)
+        rejected = {}
+        for item in json.loads(match.group(0)) if match else []:
+            if not isinstance(item, dict) or item.get('day') not in todo:
+                continue
+            try:
+                plan = check_plan(item)
+            except ClaudeError:
+                continue
+            problem = repetition(plan, [_style_of(d, p['title'], p) for d, p in plans.items()][::-1] + recent, contexts[item['day']])
+            if problem and not notes:
+                rejected[item['day']] = problem
+            else:
+                plans[item['day']] = plan
+        if not rejected:
+            break
+        notes = '\n\nYour previous plans for these days were rejected:\n' + '\n'.join(f'- {d}: {why}' for d, why in rejected.items()) + '\nChoose different directions.'
+    if not plans:
+        raise ClaudeError('Çizim planları okunamadı.')
+    return plans, cost
+
+
+def keep_drawing(day, plan, svg_text, cost):
+    """The finished picture, its words and its colours replace the old ones together."""
+    svg = sanitize(svg_text)
+    set_status(day, 'ready', svg=svg, title=plan['title'][:80], caption=plan['caption'][:300], plan=json.dumps(plan, ensure_ascii=False),
+               models=MODEL, cost=round(cost, 4), error='')
+    with STORE.lock:
+        STORE.db.execute('UPDATE day_art SET revision=revision+1 WHERE day=?', (day,))
+        STORE.db.commit()
+    STORE.event('day_art_ready', {'day': day, 'title': plan['title']})
+    art_film.wake()
+
+
+def keep_failure(day, error):
+    """An earlier picture stays when a new one fails."""
+    message = str(error)[:300] or type(error).__name__
+    existing = row(day)
+    set_status(day, 'ready' if existing and existing.get('svg') else 'failed', error=message)
+    return message
 
 
 def generate(day):
-    """Plan with Haiku, draw with Sonnet. Errors are stored, never raised to the worker."""
-    STATE['current'] = day
+    """Plan, then draw. Errors are stored, never raised to the worker."""
+    tell(current=day)
     try:
         context, _ = day_context(day)
         set_status(day, 'planning', error='')
         recent = recent_drawings(day)
         brief = context
         if recent:
-            brief += '\n\nRecent drawings (the new one must differ from all of them):\n' + '\n'.join(
-                f'- {r["day"]} "{r["title"]}": {r["style"]}; {r["subject"]}; palette {" ".join(r["palette"][:5])}' for r in recent)
-        plan_text, plan_cost = run_claude(brief, PLAN_SYSTEM, PLANNER, timeout=180)
+            brief += '\n\nRecent drawings (the new one must differ from all of them):\n' + _list_of(recent)
+        plan_text, plan_cost = run_claude(brief, PLAN_SYSTEM, MODEL, timeout=300)
         plan = parse_plan(plan_text)
         problem = repetition(plan, recent, context)
         if problem:
             # One second attempt with the reason spelled out; a still-similar answer is accepted rather than looping.
             retry = brief + f'\n\nYour previous plan was rejected. {problem} Choose a different direction.'
-            plan_text, retry_cost = run_claude(retry, PLAN_SYSTEM, PLANNER, timeout=180)
+            plan_text, retry_cost = run_claude(retry, PLAN_SYSTEM, MODEL, timeout=300)
             plan, plan_cost = parse_plan(plan_text), plan_cost + retry_cost
-        set_status(day, 'drawing', title=plan['title'][:80], caption=plan['caption'][:300], plan=json.dumps(plan, ensure_ascii=False))
-        prompt = (f'Day: {day}\nTitle (do not write it): {plan["title"]}\n'
-                  f'Art direction: {plan.get("style") or "your own choice, anything but a generic flat illustration"}\n'
-                  f'Brief: {plan["scene"]}\n'
-                  f'Mood: {plan.get("mood", "")}\nPalette: {", ".join(plan["palette"]) or "choose a distinctive palette that suits the style"}\n'
-                  'Draw it now.')
-        svg_text, draw_cost = run_claude(prompt, DRAW_SYSTEM, ILLUSTRATOR, effort='medium', timeout=900)
-        svg = sanitize(svg_text)
-        with STORE.lock:
-            STORE.db.execute('UPDATE day_art SET revision=revision+1 WHERE day=?', (day,))
-            STORE.db.commit()
-        set_status(day, 'ready', svg=svg, models=f'{PLANNER} → {ILLUSTRATOR}', cost=round(plan_cost + draw_cost, 4), error='')
-        STORE.event('day_art_ready', {'day': day, 'title': plan['title']})
-        STATE['last_error'] = None
+        set_status(day, 'drawing')
+        svg_text, draw_cost = run_claude(draw_prompt(day, plan), DRAW_SYSTEM, MODEL, timeout=1200)
+        keep_drawing(day, plan, svg_text, plan_cost + draw_cost)
+        tell(last_error=None, failures=0)
     except Exception as error:  # noqa: BLE001 - the worker must survive any single failure
-        message = str(error)[:300] or type(error).__name__
-        existing = row(day)
-        set_status(day, 'ready' if existing and existing.get('svg') else 'failed', error=message)
-        STATE['last_error'] = message
+        tell(last_error=keep_failure(day, error), failures=STATE['failures'] + 1)
     finally:
-        STATE['current'] = None
+        tell(current=None)
 
 
 def enqueue(day, front=False):
@@ -252,8 +356,8 @@ def enqueue(day, front=False):
         if day in STATE['queue'] or STATE['current'] == day:
             return False
         STATE['queue'].insert(0, day) if front else STATE['queue'].append(day)
-    existing = row(day)
-    set_status(day, 'queued', **({} if existing else {}))
+    set_status(day, 'queued')
+    STORE.changed('drawing')
     _wake.set()
     return True
 
@@ -270,48 +374,16 @@ def settings():
 def save_settings(values):
     path = STORE.base / 'day-art-settings.json'
     path.write_text(json.dumps(values, ensure_ascii=False), encoding='utf-8')
-
-
-_active_cache = {'key': None, 'days': []}
-_signature = {'token': None, 'value': None}
-
-
-def activity_signature():
-    """Changes only when messages, notes or conversation projects change; cheap enough to ask on every request.
-
-    SQLite's data_version moves on any commit by another connection (drawing progress too), so it is only
-    a fast path: when it moves, the real content is fingerprinted before any cache is thrown away.
-    """
-    calendar = STORE.base / 'calendar.sqlite'
-    mtime = calendar.stat().st_mtime_ns if calendar.exists() else 0
-    db = STORE.reader()
-    token = (id(db), db.execute('PRAGMA data_version').fetchone()[0])
-    if _signature['token'] != token:
-        notes = tuple(db.execute("SELECT count(*), total(json_extract(data,'$.revision')) FROM notes").fetchone())
-        conversations = tuple(db.execute('SELECT count(*), max(updated) FROM conversations').fetchone())
-        _signature.update(token=token, value=(notes, conversations))
-    return (mtime, _signature['value'])
+    STORE.changed('drawing')
 
 
 def active_days():
-    """Every day that holds something of the person: messages, a journal note or finished work."""
-    calendar = STORE.base / 'calendar.sqlite'
-    key = activity_signature()
-    if _active_cache['key'] == key:
-        return list(_active_cache['days'])
-    days = set()
-    if calendar.exists():
-        import sqlite3
-        from contextlib import closing
-        with closing(sqlite3.connect(calendar.resolve().as_uri() + '?mode=ro', uri=True, timeout=10)) as db:
-            days.update(r[0] for r in db.execute('SELECT DISTINCT day FROM messages'))
-    for n in STORE.summary_notes(reader=True):
-        props = n.get('properties') or {}
-        if n.get('entity_type') == 'journal' and props.get('day'):
-            days.add(props['day'])
-    result = sorted((d for d in days if d), reverse=True)
-    _active_cache.update(key=key, days=result)
-    return list(result)
+    """Every day that holds something of the person, newest first: messages or a journal note."""
+    def build():
+        days = set(message_days(STORE))
+        days.update((n.get('properties') or {}).get('day') for n in STORE.records() if n.get('entity_type') == 'journal')
+        return sorted((d for d in days if d), reverse=True)
+    return list(remember(STORE, 'active-days', ('calendar', 'notes'), build))
 
 
 def backfill_allowed():
@@ -339,38 +411,33 @@ def due_days():
     clock = datetime.now(TZ)
     today = clock.date().isoformat()
     yesterday = (clock.date() - timedelta(days=1)).isoformat()
-    have = {r['day']: (r['status'], r['updated'], r['plan'], r['error'])
-            for r in STORE.reader().execute('SELECT day,status,updated,plan,error FROM day_art')}
-
-    def stamp_of(updated):
-        return datetime.fromisoformat(updated).astimezone(TZ) if updated else None
+    have = {r['day']: (r['status'], r['updated']) for r in STORE.reader().execute('SELECT day,status,updated FROM day_art')}
 
     def needs(key):
-        status, updated, _, _ = have.get(key, ('empty', None, '', ''))
+        status, updated = have.get(key, ('empty', None))
         if status == 'empty':
             return True
-        stamp = stamp_of(updated)
+        stamp = datetime.fromisoformat(updated).astimezone(TZ) if updated else None
         if status == 'failed':
             return not stamp or clock - stamp > timedelta(hours=6)
         return status == 'ready' and bool(stamp) and stamp.date().isoformat() <= key
 
-    def old_style(key):
-        # Drawings from the old house-style prompt carry no art direction; the user asked for all of them
-        # to be redrawn. A failed redraw keeps its old picture and is retried after six hours, not in a loop.
-        status, updated, plan, error = have.get(key, ('empty', None, '', ''))
-        if status != 'ready' or not plan or '"style"' in plan:
-            return False
-        stamp = stamp_of(updated)
-        return not error or not stamp or clock - stamp > timedelta(hours=6)
-
-    lived = [d for d in active_days() if d < today]
-    active = [d for d in lived if needs(d)]
+    active = [d for d in active_days() if d < today and needs(d)]
     days = [d for d in active if d == yesterday]
     if backfill_allowed():
         days += [d for d in active if d != yesterday]
-        # Redraws run from the first day forward, after anything that has no picture at all.
-        days += sorted(d for d in lived if d not in days and old_style(d))
+        if config.get('redraw') and not claude_client.api_key():
+            # Without an API key there are no batches: the signed-in session redraws one picture after another.
+            days += [d for d in outdated_days() if d not in days]
     return days
+
+
+def outdated_days():
+    """Days whose picture was made by an earlier model, newest first. A failed redraw keeps its old picture and rests for six hours."""
+    limit = (datetime.now(timezone.utc) - timedelta(hours=6)).isoformat()
+    return [r[0] for r in STORE.reader().execute(
+        "SELECT day FROM day_art WHERE svg<>'' AND models<>? AND day<? AND (error='' OR updated<?) ORDER BY day DESC",
+        (MODEL, datetime.now(TZ).date().isoformat(), limit))]
 
 
 def seconds_to_midnight():
@@ -386,30 +453,52 @@ def coverage():
             'waiting_for_key': not settings().get('backfill_started') and not claude_client.api_key()}
 
 
+def redraw_state():
+    counts = {bool(r[0]): (r[1], r[2] or 0.0) for r in STORE.reader().execute(
+        "SELECT models=?,COUNT(*),SUM(cost) FROM day_art WHERE svg<>'' GROUP BY 1", (MODEL,))}
+    (done, spent), (remaining, _) = counts.get(True, (0, 0.0)), counts.get(False, (0, 0.0))
+    # What the latest ones cost says what the rest will; a drawing sent on its own costs about twice as much as one in a batch.
+    latest = [r[0] for r in STORE.reader().execute("SELECT cost FROM day_art WHERE svg<>'' AND models=? AND cost>0 ORDER BY updated DESC LIMIT 15", (MODEL,))]
+    each = statistics.median(latest) if len(latest) > 3 else 0.35 if claude_client.batches_usable() else 0.72
+    return {'active': bool(settings().get('redraw')), 'remaining': remaining, 'done': done, 'under_way': len(art_batch.days_under_way(STORE)),
+            'spent_usd': round(spent, 2), 'estimate_usd': round(remaining * each, 1)}
+
+
+def start_redraw(limit=None):
+    """Redraw every picture made by an earlier model, or only the newest `limit` of them. The old ones are kept in a file first."""
+    rows = [dict(r) for r in STORE.reader().execute("SELECT * FROM day_art WHERE svg<>'' AND models<>?", (MODEL,))]
+    if rows and not settings().get('redraw_backup'):
+        path = STORE.base / f'day-art-before-{datetime.now(TZ):%Y%m%d-%H%M%S}.json.gz'
+        with gzip.open(path, 'wt', encoding='utf-8') as f:
+            json.dump(rows, f, ensure_ascii=False)
+        save_settings({**settings(), 'redraw_backup': path.name})
+    save_settings({**settings(), 'redraw': True, 'redraw_limit': limit, 'backfill_started': True})
+
+
 def worker():
     while True:
+        pause = 600
         try:
             with _queue_lock:
                 day = STATE['queue'].pop(0) if STATE['queue'] else None
-            STATE['available'] = bool(claude_client.routes())
+            tell(available=bool(claude_client.routes()))
             if day is None and STATE['available']:
                 due = due_days()
                 day = due[0] if due else None
             if day:
-                STATE['running'] = True
+                tell(running=True)
                 generate(day)
-                STATE['running'] = False
+                tell(running=False)
                 # Leave the Claude session room for the user's own work between automatic drawings;
                 # the API key route has no such contention, so it only takes a short breath.
-                pause = 5 if STATE['queue'] else 20 if claude_client.STATE.get('last_route') == 'api' else 120
-                _wake.wait(pause)
-                _wake.clear()
-                continue
+                # Repeated failures usually mean a usage limit: wait it out instead of failing every remaining day.
+                pause = 5 if STATE['queue'] else 1800 if STATE['failures'] >= 3 else 20 if claude_client.STATE.get('last_route') == 'api' else 120
+            else:
+                pause = art_batch.step() or 600
         except Exception as error:  # noqa: BLE001
-            STATE['last_error'] = str(error)[:300]
-            STATE['running'] = False
+            tell(last_error=str(error)[:300], running=False)
         # Wake right after midnight so the finished day is drawn at once.
-        _wake.wait(min(600, seconds_to_midnight() + 5))
+        _wake.wait(min(pause, seconds_to_midnight() + 5))
         _wake.clear()
 
 
@@ -430,25 +519,32 @@ def public(r):
         return None
     plan = json.loads(r['plan']) if r.get('plan') else {}
     return {'day': r['day'], 'status': r['status'], 'revision': r['revision'], 'title': r['title'], 'caption': r['caption'],
-            'palette': plan.get('palette', []), 'mood': plan.get('mood'), 'has_image': bool(r['svg']), 'error': r['error'],
-            'models': r['models'], 'updated': r['updated'], 'url': f'/api/day-art/{r["day"]}.svg?v={r["revision"]}' if r['svg'] else None}
+            'palette': plan.get('palette', []), 'mood': plan.get('mood'), 'has_image': bool(r['svg']), 'animated': '<animate' in (r['svg'] or ''), 'error': r['error'],
+            'models': r['models'], 'updated': r['updated'], 'url': f'/api/day-art/{r["day"]}.svg?v={r["revision"]}' if r['svg'] else None,
+            **art_film.addresses(r['day'], r['revision'])}
 
 
 @router.get('')
-def month(month: str):
+def month_answer(month: str):
     if not re.fullmatch(r'\d{4}-(0[1-9]|1[0-2])', month):
         raise HTTPException(400, 'Ay YYYY-AA olmalı.')
-    rows = [dict(r) for r in STORE.reader().execute("SELECT day,status,revision,title,caption,plan,error,models,updated,svg<>'' as svg FROM day_art WHERE day BETWEEN ? AND ?", (month + '-01', month + '-31'))]
-    for r in rows:
-        r['svg'] = 'x' if r['svg'] else ''
-    return {'items': [public(r) for r in rows], 'status': status()}
+    return answer(STORE, ('day-art-month', month), ('day_art', 'films'), lambda: drawings(month))
+
+
+def drawings(month):
+    rows = [dict(r) for r in STORE.reader().execute("SELECT day,status,revision,title,caption,plan,error,models,updated,CASE WHEN svg='' THEN '' WHEN instr(svg,'<animate')>0 THEN '<animate' ELSE 'x' END AS svg FROM day_art WHERE day BETWEEN ? AND ?", (month + '-01', month + '-31'))]
+    return {'items': [public(r) for r in rows]}
 
 
 @router.get('/status')
+def status_answer():
+    return answer(STORE, 'day-art-status', ('day_art', 'drawing', 'calendar', 'notes', '@day'), status)
+
+
 def status():
     return {'available': STATE['available'], 'running': STATE['running'], 'current': STATE['current'], 'queue': list(STATE['queue']),
-            'last_error': STATE['last_error'], 'auto': settings().get('auto'), 'planner': PLANNER, 'illustrator': ILLUSTRATOR,
-            'claude': claude_client.status(), 'coverage': coverage()}
+            'last_error': STATE['last_error'], 'auto': settings().get('auto'), 'model': MODEL, 'redraw': redraw_state(),
+            'coverage': coverage()}
 
 
 @router.post('/settings')
@@ -461,25 +557,49 @@ def update_settings(data: dict = Body(...)):
     return status()
 
 
+@router.post('/redraw')
+def redraw_all(data: dict = Body(...)):
+    if data.get('start') is True:
+        limit = data.get('limit')
+        if limit is not None and (isinstance(limit, bool) or not isinstance(limit, int) or limit < 1):
+            raise HTTPException(422, 'limit bir gün sayısı olmalı.')
+        start_redraw(limit)
+    elif data.get('start') is False:
+        save_settings({**settings(), 'redraw': False})
+    else:
+        raise HTTPException(422, 'start true ya da false olmalı.')
+    tell(failures=0)
+    _wake.set()
+    return status()
+
+
 @router.get('/{day}.svg')
-def image(day: str):
+def image(day: str, still_only: bool = Query(False, alias='still')):
     r = row(valid_day(day))
     if not r or not r['svg']:
         raise HTTPException(404, 'Bu gün için çizim yok.')
-    return Response(r['svg'], media_type='image/svg+xml', headers={'Cache-Control': 'private, max-age=31536000, immutable',
+    return Response(still(r['svg']) if still_only else r['svg'], media_type='image/svg+xml', headers={'Cache-Control': 'private, max-age=31536000, immutable',
                                                                   'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'"})
 
 
 @router.get('/{day}')
-def get_day(day: str):
-    return {'art': public(row(valid_day(day))), 'status': status()}
+def day_answer(day: str):
+    valid_day(day)
+    return answer(STORE, ('day-art', day), ('day_art', 'films', 'drawing'), lambda: get_day(day))
+
+
+def get_day(day):
+    """The day's drawing. Until it has one, the last drawing before it comes along for the page to show."""
+    art = public(row(day))
+    before = None if art and art['url'] else STORE.reader().execute("SELECT * FROM day_art WHERE svg<>'' AND day<? ORDER BY day DESC LIMIT 1", (day,)).fetchone()
+    return {'art': art, 'last': public(dict(before)) if before else None, 'status': {'available': STATE['available']}}
 
 
 @router.post('/{day}/generate')
 def request_drawing(day: str):
     valid_day(day)
-    STATE['available'] = bool(claude_client.routes())
+    tell(available=bool(claude_client.routes()))
     if not STATE['available']:
         raise HTTPException(503, 'Claude ulaşılamıyor: API anahtarı yok ve Claude Code bulunamadı. Claude masaüstü uygulamasında oturum aç.')
     enqueue(day, front=True)
-    return {'art': public(row(day)), 'status': status()}
+    return get_day(day)

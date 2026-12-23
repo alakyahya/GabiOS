@@ -1,25 +1,30 @@
 import React, { useMemo, useRef, useState } from 'react';
-import { ChevronLeft, ChevronRight, MessageSquare, CheckCircle2, Circle, Plus, Wand2, ArrowRight, ImagePlus, X, Gavel, Sparkles } from 'lucide-react';
-import { useQuery, invalidate } from '../../lib/store.js';
-import { post, patch } from '../../lib/api.js';
-import { Link, navigate } from '../../lib/router.js';
-import { dayKey, shiftDay, fromDayKey, stamp, greeting, time, num, longDate, weekday, relative, plain } from '../../lib/format.js';
-import { MOODS, TASK_STATUS } from '../../lib/labels.js';
-import { Agent, Button, Section, Empty, Skeleton, ErrorNotice, Chip, useToast, IconButton, Badge, When } from '../../ui/index.jsx';
-import { openPanel, openComposer } from '../../shell/ui-state.js';
-import { usePrefs } from '../../shell/prefs.js';
+import { ChevronLeft, ChevronRight, MessageSquare, CheckCircle2, Circle, Plus, ArrowRight, ImagePlus, X } from 'lucide-react';
+import { useQuery } from '../../lib/store.js';
+import { api, post, patch } from '../../lib/api.js';
+import { at, dayPath } from '../../lib/data.js';
+import { Link, navigate, ahead, behind } from '../../lib/router.js';
+import { dayKey, shiftDay, weekOf, fromDayKey, greeting, time, num, longDate, weekday, relative, plain } from '../../lib/format.js';
+import { MOODS, TASK_STATUS, agentKey } from '../../lib/labels.js';
+import { Agent, Button, Section, Empty, Skeleton, ErrorNotice, Chip, useToast, IconButton } from '../../ui/index.jsx';
+import { opens } from '../../shell/ui-state.js';
+import { useMotion, usePrefs } from '../../shell/prefs.js';
 import { DayCover } from './DayArt.jsx';
+import { SmallDrawing } from './Drawing.jsx';
+
+const near = (day) => ahead(() => behind(dayPath(day)));
 
 export function Today({ day: routeDay }) {
   const today = dayKey();
   const day = routeDay && /^\d{4}-\d{2}-\d{2}$/.test(routeDay) ? routeDay : today;
   const isToday = day === today;
   const prefs = usePrefs();
-  const summary = useQuery(`day-summary?${day}`, '/api/day-summary', { query: { day } });
-  const { data: overview } = useQuery('v3/overview', '/api/v3/overview');
+  const summary = useQuery(at.day(day));
+  const { data: overview } = useQuery(at.overview);
   const s = summary.data;
-  const agents = new Set((s?.work?.items || []).map((w) => w.agent));
-  const go = (key) => navigate(key === today ? '/' : `/gun/${key}`, { keepScroll: true });
+  const go = (key) => navigate(dayPath(key), { keepScroll: true });
+
+  const name = prefs.displayName || overview?.owner_name;
 
   return (
     <div className="page today">
@@ -27,17 +32,14 @@ export function Today({ day: routeDay }) {
         day={day}
         isToday={isToday}
         nav={(
-          <div className="today-top">
-            <span className="stamp">{stamp(fromDayKey(day))}</span>
-            <div className="day-nav">
-              <IconButton icon={ChevronLeft} label="Önceki gün" onClick={() => go(shiftDay(day, -1))} />
-              {!isToday && <Button size="sm" variant="quiet" onClick={() => go(today)}>Bugün</Button>}
-              <IconButton icon={ChevronRight} label="Sonraki gün" disabled={isToday} onClick={() => go(shiftDay(day, 1))} />
-            </div>
+          <div className="day-nav">
+            <IconButton icon={ChevronLeft} label="Önceki gün" {...near(shiftDay(day, -1))} onClick={() => go(shiftDay(day, -1))} />
+            <IconButton icon={ChevronRight} label="Sonraki gün" disabled={isToday} {...near(shiftDay(day, 1))} onClick={() => go(shiftDay(day, 1))} />
+            {!isToday && <Button size="sm" variant="quiet" {...near(today)} onClick={() => go(today)}>Bugüne dön</Button>}
           </div>
         )}
-        title={isToday ? <>{greeting()}{(prefs.displayName || overview?.owner_name) ? <>, <span>{prefs.displayName || overview?.owner_name}</span></> : null}.</> : <>{longDate(fromDayKey(day))} <span>{weekday(fromDayKey(day))}</span></>}
-        lede={s ? <DaySentence summary={s} agents={agents.size} isToday={isToday} review={overview?.counts?.review} /> : '\u00a0'}
+        greeting={isToday ? `${greeting()}${name ? `, ${name}` : ''}.` : ''}
+        lede={s ? <DaySentence summary={s} isToday={isToday} review={overview?.counts?.review} /> : '\u00a0'}
       />
 
       <WeekStrip day={day} today={today} onPick={go} />
@@ -60,74 +62,92 @@ export function Today({ day: routeDay }) {
   );
 }
 
-function DaySentence({ summary, agents, isToday, review }) {
+const sentence = (parts) => (parts.length > 1 ? `${parts.slice(0, -1).join(', ')} ve ${parts.at(-1)}` : parts[0]);
+
+function DaySentence({ summary, isToday, review }) {
   const parts = [];
-  if (summary.messages_total) parts.push(`${agents || 1} ajanla ${num(summary.messages_total)} mesaj`);
+  if (summary.messages_total) parts.push(`${summary.work.agents || 1} ajanla ${num(summary.messages_total)} mesaj`);
   if (summary.decisions?.total) parts.push(`${summary.decisions.total} yeni karar`);
   if (summary.tasks?.completed?.total) parts.push(`${summary.tasks.completed.total} iş bitti`);
   if (!parts.length) return isToday ? 'Bugün henüz bir ajanla konuşmadın. Günün notunu yazarak başlayabilirsin.' : 'Bu günde kaydedilmiş bir konuşma ya da iş yok.';
-  return <>{isToday ? 'Bugün ' : 'Bu gün '}{parts.join(' · ')}.{isToday && review ? <> Gelen kutusunda <Link to="/hafiza" className="link">{review} kayıt</Link> kararını bekliyor.</> : null}</>;
+  return <>{isToday ? 'Bugün ' : 'Bu gün '}{sentence(parts)}.{isToday && review ? <> Gelen kutusunda <Link to="/hafiza" className="link">{review} kayıt</Link> kararını bekliyor.</> : null}</>;
 }
 
 function WeekStrip({ day, today, onPick }) {
-  const date = fromDayKey(day);
-  const offset = (date.getUTCDay() + 6) % 7; // Monday first
-  const monday = shiftDay(day, -offset);
-  const days = Array.from({ length: 7 }, (_, i) => shiftDay(monday, i));
-  const months = [...new Set(days.map((d) => d.slice(0, 7)))];
-  const a = useQuery(`calendar?${months[0]}`, '/api/calendar', { query: { month: months[0] } });
-  const b = useQuery(months[1] ? `calendar?${months[1]}` : null, '/api/calendar', { query: { month: months[1] } });
-  const counts = { ...(a.data?.days || {}), ...(b.data?.days || {}) };
-  const artA = useQuery(`day-art?month=${months[0]}`, '/api/day-art', { query: { month: months[0] } });
-  const artB = useQuery(months[1] ? `day-art?month=${months[1]}` : null, '/api/day-art', { query: { month: months[1] } });
+  const days = weekOf(day);
+  const [first, second] = [...new Set(days.map((d) => d.slice(0, 7)))];
+  const a = useQuery(at.counts(first));
+  const b = useQuery(second ? at.counts(second) : null, { keepPrevious: false });
+  const counts = { ...a.data?.days, ...b.data?.days };
+  const artA = useQuery(at.arts(first));
+  const artB = useQuery(second ? at.arts(second) : null, { keepPrevious: false });
   const arts = Object.fromEntries([...(artA.data?.items || []), ...(artB.data?.items || [])].map((x) => [x.day, x]));
-  const max = Math.max(1, ...days.map((d) => counts[d]?.messages || 0));
-  const short = new Intl.DateTimeFormat('tr-TR', { weekday: 'short', timeZone: 'Europe/Istanbul' });
+  const [looking, setLooking] = useState(null);
+  const moving = useMotion();
   return (
     <div className="week" role="group" aria-label="Hafta">
-      <IconButton icon={ChevronLeft} label="Önceki hafta" onClick={() => onPick(shiftDay(day, -7))} />
+      <IconButton icon={ChevronLeft} label="Önceki hafta" {...near(shiftDay(day, -7))} onClick={() => onPick(shiftDay(day, -7))} />
       <div className="week-days">
         {days.map((d) => {
           const n = counts[d]?.messages || 0;
           const future = d > today;
+          const soon = near(d);
           return (
-            <button key={d} type="button" className="week-day" aria-pressed={d === day} disabled={future} onClick={() => onPick(d)}
+            <button key={d} type="button" className="week-day" aria-pressed={d === day} disabled={future} {...soon} onClick={() => onPick(d)}
+              onPointerEnter={() => { setLooking(d); soon.onPointerEnter(); }} onPointerLeave={() => { setLooking(null); soon.onPointerLeave(); }}
               aria-label={`${longDate(fromDayKey(d))}, ${n} mesaj`} data-today={d === today}>
-              {arts[d]?.url ? <img className="week-art" src={arts[d].url} alt="" loading="lazy" /> : <span className="week-art empty" aria-hidden="true" />}
-              <span className="wd">{short.format(fromDayKey(d))}</span>
+              {arts[d]?.url ? <span className="week-art"><SmallDrawing art={arts[d]} playing={moving && looking === d} /></span> : <span className="week-art empty" aria-hidden="true" />}
               <span className="dn">{Number(d.slice(8))}</span>
-              <span className="heat" aria-hidden="true"><i style={{ width: `${n ? Math.max(12, (n / max) * 100) : 0}%` }} /></span>
-              <span className="n tnum">{n ? num(n) : '—'}</span>
+              <span className="wd">{weekday(fromDayKey(d))}</span>
+              <span className="n tnum">{n ? `${num(n)} mesaj` : ''}</span>
             </button>
           );
         })}
       </div>
-      <IconButton icon={ChevronRight} label="Sonraki hafta" disabled={shiftDay(monday, 7) > today} onClick={() => onPick(shiftDay(day, 7) > today ? today : shiftDay(day, 7))} />
+      <IconButton icon={ChevronRight} label="Sonraki hafta" disabled={shiftDay(days[0], 7) > today} onClick={() => onPick(shiftDay(day, 7) > today ? today : shiftDay(day, 7))} />
     </div>
   );
 }
 
+/** The day as a ledger: one entry per project, the person's conversations first; the same order given again and again is one line. */
 function WorkSection({ summary, loading }) {
-  const items = summary?.work?.items || [];
+  const { projects = [], total = 0, yours = 0 } = summary?.work || {};
+  const count = [yours && `${num(yours)} konuşma`, total > yours && `${num(total - yours)} ajan oturumu`].filter(Boolean).join(', ');
   return (
-    <Section title="Günden kalanlar" actions={summary?.work?.total > items.length ? <span className="count">{summary.work.total} oturum</span> : null}>
-      <div className="panel">
-        {loading ? <Skeleton rows={3} /> : items.length ? (
-          <div className="list">
-            {items.map((w) => (
-              <Link key={`${w.agent}-${w.session_id}`} to={`/arsiv/konusma/${w.source.hash}?tur=${w.source.turn_idx}`} className="item work-item">
-                <span className="time-col tnum">{time(w.first_at)}</span>
-                <span className="item-main">
-                  <span className="item-title">{w.title}</span>
-                  <span className="item-sub"><Agent name={w.agent} /> {w.project && <>· {w.project}</>} · {num(w.messages)} mesaj{w.last_at && w.last_at !== w.first_at ? ` · ${time(w.last_at)}'e kadar` : ''}</span>
-                </span>
-                <ArrowRight size={15} className="muted" />
-              </Link>
-            ))}
-          </div>
-        ) : <Empty icon={MessageSquare} title="Bu günde çalışma oturumu yok">Ajanlarla yaptığın konuşmalar burada başlıklarıyla görünür.</Empty>}
-      </div>
+    <Section title="Ne üzerinde çalışıldı" actions={count ? <span className="count">{count}</span> : null}>
+      {loading ? <Skeleton rows={4} /> : projects.length ? (
+        <div className="list">{projects.map((p) => <WorkProject key={p.project || '-'} entry={p} />)}</div>
+      ) : <Empty icon={MessageSquare} title="Bu günde çalışma oturumu yok">Ajanlarla yaptığın konuşmalar burada projelerine göre görünür.</Empty>}
     </Section>
+  );
+}
+
+function WorkProject({ entry }) {
+  const [all, setAll] = useState(false);
+  const yours = entry.items.filter((w) => w.yours).length;
+  const shown = all ? entry.items : entry.items.slice(0, Math.min(Math.max(yours, 2), 4));
+  const hidden = entry.lines_total - shown.length;
+  return (
+    <article className="work-project">
+      <header>
+        <h3>{entry.project || 'Projesiz'}</h3>
+        <span className="count">{num(entry.messages)} mesaj</span>
+      </header>
+      <ul>
+        {shown.map((w) => (
+          <li key={w.source.hash}>
+            <Link to={`/arsiv/konusma/${w.source.hash}?tur=${w.source.turn_idx}`} className="work-line">
+              <span className="time-col tnum">{time(w.first_at)}</span>
+              <span className="work-title">{w.title}</span>
+              <span className="work-meta"><Agent name={w.agent} />{w.sessions > 1 ? `${num(w.sessions)} kez` : `${num(w.messages)} mesaj`}</span>
+            </Link>
+          </li>
+        ))}
+        {hidden > 0 && (all
+          ? <li className="work-more muted">{num(hidden)} başlık daha Arşiv'de</li>
+          : <li><button type="button" className="work-more" onClick={() => setAll(true)}>{num(hidden)} başlık daha</button></li>)}
+      </ul>
+    </article>
   );
 }
 
@@ -135,11 +155,10 @@ function Decisions({ summary }) {
   const items = summary?.decisions?.items || [];
   if (!items.length) return null;
   return (
-    <Section title="Bugün alınan kararlar">
+    <Section title="Alınan kararlar">
       <div className="panel list">
         {items.map((d) => (
-          <button key={d.id} type="button" className="item" style={{ gridTemplateColumns: '28px minmax(0,1fr) auto' }} onClick={() => openPanel('record', d.id)}>
-            <span className="item-lead"><Gavel /></span>
+          <button key={d.id} type="button" className="item" style={{ gridTemplateColumns: 'minmax(0,1fr) auto' }} {...opens('record', d.id)}>
             <span className="item-main"><span className="item-title">{d.title}</span><span className="item-sub">{d.project} · <Agent name={d.source.agent} /></span></span>
             <span className="item-meta tnum">{time(d.source.at)}</span>
           </button>
@@ -149,44 +168,55 @@ function Decisions({ summary }) {
   );
 }
 
+/** Messages in order; the same automatic prompt sent many times is one line with a count. */
 function MessageFlow({ day, total }) {
-  const [limit, setLimit] = useState(30);
-  const { data, loading } = useQuery(`calendar?${day.slice(0, 7)}&day=${day}&limit=${limit}`, '/api/calendar', { query: { month: day.slice(0, 7), day, limit } });
-  const items = data?.items || [];
+  const [show, setShow] = useState(10);
+  const { data, loading } = useQuery(at.messages(day));
+  const rows = useMemo(() => {
+    const seen = new Map();
+    for (const m of data?.items || []) {
+      const text = plain(m.preview);
+      const key = `${m.role}|${m.agent}|${text}`;
+      if (seen.has(key)) seen.get(key).times += 1;
+      else seen.set(key, { ...m, text, times: 1 });
+    }
+    return [...seen.values()];
+  }, [data]);
   if (!total && !loading) return null;
   return (
     <Section title="Mesaj akışı" actions={<span className="count">{num(data?.total ?? total ?? 0)} mesaj</span>}>
       <ol className="flow">
-        {items.map((m) => (
-          <li key={m.id} data-agent={agentKeyOf(m.agent)} data-role={m.role}>
+        {rows.slice(0, show).map((m) => (
+          <li key={m.id} data-agent={agentKey(m.agent)} data-role={m.role}>
             <Link to={`/arsiv/konusma/${m.hash}?tur=${m.turn_idx}`} className="flow-row">
-              <span className="time-col tnum">{time(m.at)}</span>
+              <span className="time-col">{time(m.at)}</span>
               <span className="flow-body">
-                <span className="flow-who">{m.role === 'user' ? (m.origin === 'agent_task' ? 'Otomatik görev' : 'Sen') : m.agent} <span className="muted">· {m.title?.slice(0, 60)}</span></span>
-                <span className="flow-text">{plain(m.preview)}</span>
+                <span className="flow-who">{m.role === 'user' ? (m.origin === 'agent_task' ? 'Otomatik görev' : 'Sen') : m.agent}
+                  {m.title && !m.text.startsWith(m.title.slice(0, 24)) && <span className="muted">{m.title}</span>}
+                  {m.times > 1 && <span className="count">{num(m.times)} kez</span>}</span>
+                <span className="flow-text">{m.text}</span>
               </span>
             </Link>
           </li>
         ))}
       </ol>
-      {data && data.total > items.length && <div><Button size="sm" onClick={() => setLimit((l) => Math.min(l + 40, 80))} disabled={limit >= 80}>{limit >= 80 ? 'Kalanı Arşiv’de' : 'Daha fazla göster'}</Button></div>}
+      {rows.length > show ? <div><Button size="sm" onClick={() => setShow((n) => n + 20)}>Daha fazla göster</Button></div>
+        : data?.total > data?.items.length && <p className="muted">Günün kalan mesajları <Link to="/arsiv" className="link">Arşiv'de</Link>.</p>}
     </Section>
   );
 }
 
-const agentKeyOf = (name) => ({ Claude: 'claude', Codex: 'codex', Hermes: 'hermes', Antigravity: 'antigravity', Ollama: 'ollama', Gemini: 'gemini' }[name] || 'other');
-
 function InboxTeaser({ count }) {
-  const { data } = useQuery('v3/triage?limit=1', '/api/v3/triage', { query: { limit: 1 } });
+  const { data } = useQuery(at.triage(1));
   const auto = (data?.counts?.approve || 0) + (data?.counts?.dismiss || 0) + (data?.counts?.merged || 0);
   return (
     <Link to="/hafiza" className="teaser">
-      <span className="teaser-icon"><Wand2 /></span>
+      <b className="tnum">{num(count)}</b>
       <span>
-        <strong>{count} kayıt senin kararını bekliyor</strong>
-        <span className="muted">{auto ? `GabiOS ${num(auto)} adayı kendisi ayıkladı; yalnızca belirsizler kaldı.` : 'Geçmiş konuşmalardan çıkan kalıcı kural adayları.'}</span>
+        <strong>kayıt kararını bekliyor</strong>
+        <span>{auto ? `Diğer ${num(auto)} aday kendiliğinden ayıklandı.` : 'Geçmiş konuşmalardan çıkan kalıcı kural adayları.'}</span>
       </span>
-      <ArrowRight size={16} />
+      <ArrowRight size={18} aria-hidden="true" />
     </Link>
   );
 }
@@ -197,21 +227,19 @@ function Journal({ day, entries }) {
   const [text, setText] = useState('');
   const [mood, setMood] = useState(null);
   const [busy, setBusy] = useState(false);
-  const { data: full } = useQuery(existing ? `v2/journal/${existing.id}` : null, `/api/v2/journal/${existing?.id}`);
   const currentMood = mood ?? existing?.mood ?? '';
   async function save() {
     if (!text.trim() && currentMood === (existing?.mood || '')) return;
     setBusy(true);
     try {
-      if (existing && full) {
-        const body = text.trim() ? [full.body, text.trim()].filter(Boolean).join('\n\n') : full.body;
-        await patch(`/api/v2/journal/${existing.id}`, { body, properties: { mood: currentMood }, expectedRevision: full.revision });
+      if (existing) {
+        const body = [existing.body, text.trim()].filter(Boolean).join('\n\n');
+        await patch(`/api/v2/journal/${existing.id}`, { body, properties: { mood: currentMood }, expectedRevision: existing.source.revision });
       } else {
         await post('/api/v2/journal', { title: `Günlük · ${day}`, body: text.trim(), properties: { day, mood: currentMood } });
       }
       setText('');
       setMood(null);
-      invalidate('');
       toast('Günlüğe eklendi');
     } catch (error) { toast(error.message, { tone: 'error' }); } finally { setBusy(false); }
   }
@@ -236,7 +264,7 @@ function Journal({ day, entries }) {
 function PhotoCover({ day }) {
   const toast = useToast();
   const input = useRef(null);
-  const { data } = useQuery(`day-covers/${day}`, `/api/day-covers/${day}`);
+  const { data } = useQuery(at.cover(day));
   async function pick(event) {
     const file = event.target.files?.[0];
     event.target.value = '';
@@ -250,14 +278,12 @@ function PhotoCover({ day }) {
     });
     try {
       await post(`/api/day-covers/${day}`, { data: dataUrl, filename: file.name, caption: '', expectedRevision: data?.revision ?? 0 }, { timeout: 60000 });
-      invalidate(`day-covers/${day}`);
       toast('Günün kapağı eklendi');
     } catch (error) { toast(error.message, { tone: 'error' }); }
   }
   async function clear() {
     try {
       await post(`/api/day-covers/${day}/clear`, { expectedRevision: data.revision });
-      invalidate(`day-covers/${day}`);
     } catch (error) { toast(error.message, { tone: 'error' }); }
   }
   return (
@@ -275,7 +301,7 @@ function PhotoCover({ day }) {
 
 function Tasks({ day, summary, isToday }) {
   const toast = useToast();
-  const { data: workspace } = useQuery('v2/workspace', '/api/v2/workspace');
+  const { data: workspace } = useQuery(at.workspace);
   const [title, setTitle] = useState('');
   const open = useMemo(() => (workspace?.tasks || [])
     .filter((t) => !t.archived && t.status !== 'done')
@@ -287,22 +313,19 @@ function Tasks({ day, summary, isToday }) {
     try {
       await post('/api/v2/tasks', { title: title.trim(), properties: { status: 'todo', due_date: isToday ? day : '' } });
       setTitle('');
-      invalidate('');
     } catch (error) { toast(error.message, { tone: 'error' }); }
   }
   async function complete(task) {
     try {
       await patch(`/api/v2/tasks/${task.id}`, { properties: { status: 'done' }, expectedRevision: task.revision });
-      invalidate('');
       toast('İş tamamlandı', { action: { label: 'Geri al', run: async () => {
-        const fresh = await (await fetch(`/api/v2/tasks/${task.id}`)).json();
+        const fresh = await api(at.task(task.id));
         await patch(`/api/v2/tasks/${task.id}`, { properties: { status: task.status }, expectedRevision: fresh.revision });
-        invalidate('');
       } } });
     } catch (error) { toast(error.message, { tone: 'error' }); }
   }
   return (
-    <Section title="İşler" actions={<Link to="/projeler/isler" className="link" style={{ fontSize: 12 }}>Pano</Link>}>
+    <Section title="İşler" actions={<Link to="/projeler/isler" className="link">Pano</Link>}>
       <div className="panel">
         <form onSubmit={add} className="quick-add">
           <Plus size={15} aria-hidden="true" />
@@ -313,7 +336,7 @@ function Tasks({ day, summary, isToday }) {
             {open.slice(0, 7).map((t) => (
               <li key={t.id} className="task-row">
                 <button type="button" className="task-check" aria-label={`${t.title} tamamlandı olarak işaretle`} onClick={() => complete(t)}><Circle /></button>
-                <button type="button" className="task-title" onClick={() => openPanel('task', t.id)}>
+                <button type="button" className="task-title" {...opens('task', t.id)}>
                   <span>{t.title}</span>
                   <span className="item-sub">{[t.project !== 'Kişisel' && t.project, t.due_date && (t.due_date < day ? `gecikti · ${t.due_date}` : t.due_date === day ? 'bugün' : t.due_date), t.status !== 'todo' && TASK_STATUS[t.status]?.label].filter(Boolean).join(' · ')}</span>
                 </button>
@@ -322,7 +345,7 @@ function Tasks({ day, summary, isToday }) {
             {done.map((t) => (
               <li key={t.id} className="task-row done">
                 <span className="task-check" aria-hidden="true"><CheckCircle2 /></span>
-                <button type="button" className="task-title" onClick={() => openPanel('task', t.id)}><span>{t.title}</span></button>
+                <button type="button" className="task-title" {...opens('task', t.id)}><span>{t.title}</span></button>
               </li>
             ))}
           </ul>
@@ -334,11 +357,11 @@ function Tasks({ day, summary, isToday }) {
 }
 
 function Resume() {
-  const { data } = useQuery('conversation-list?resume', '/api/conversation-list', { query: { limit: 30 } });
+  const { data } = useQuery(at.recent);
   const projects = [];
   const seen = new Set();
   for (const c of data?.items || []) {
-    const key = c.project || c.display_title;
+    const key = c.project || c.title;
     if (!c.project || seen.has(key)) continue;
     seen.add(key);
     projects.push(c);
@@ -352,7 +375,7 @@ function Resume() {
           <Link key={c.hash} to={`/arsiv/konusma/${c.hash}`} className="item" style={{ gridTemplateColumns: 'minmax(0,1fr) auto' }}>
             <span className="item-main">
               <span className="item-title">{c.project}</span>
-              <span className="item-sub"><Agent name={c.agent} /> · {c.display_title}</span>
+              <span className="item-sub"><Agent name={c.agent} /> · {c.title}</span>
             </span>
             <span className="item-meta">{relative(c.last_at)}</span>
           </Link>

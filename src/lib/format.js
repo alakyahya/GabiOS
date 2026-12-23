@@ -1,12 +1,13 @@
 // Every date is shown in Europe/Istanbul, the user's own calendar, regardless of source format.
 const TZ = 'Europe/Istanbul';
-const dayFmt = new Intl.DateTimeFormat('en-CA', { timeZone: TZ, year: 'numeric', month: '2-digit', day: '2-digit' });
-const timeFmt = new Intl.DateTimeFormat('tr-TR', { timeZone: TZ, hour: '2-digit', minute: '2-digit' });
-const shortFmt = new Intl.DateTimeFormat('tr-TR', { timeZone: TZ, day: 'numeric', month: 'short' });
-const longFmt = new Intl.DateTimeFormat('tr-TR', { timeZone: TZ, day: 'numeric', month: 'long', year: 'numeric' });
-const fullFmt = new Intl.DateTimeFormat('tr-TR', { timeZone: TZ, day: 'numeric', month: 'long', year: 'numeric', hour: '2-digit', minute: '2-digit' });
-const weekdayFmt = new Intl.DateTimeFormat('tr-TR', { timeZone: TZ, weekday: 'long' });
-const number = new Intl.NumberFormat('tr-TR');
+const dayFmt = /* @__PURE__ */ new Intl.DateTimeFormat('en-CA', { timeZone: TZ, year: 'numeric', month: '2-digit', day: '2-digit' });
+const timeFmt = /* @__PURE__ */ new Intl.DateTimeFormat('tr-TR', { timeZone: TZ, hour: '2-digit', minute: '2-digit' });
+const shortFmt = /* @__PURE__ */ new Intl.DateTimeFormat('tr-TR', { timeZone: TZ, day: 'numeric', month: 'short' });
+const longFmt = /* @__PURE__ */ new Intl.DateTimeFormat('tr-TR', { timeZone: TZ, day: 'numeric', month: 'long', year: 'numeric' });
+const fullFmt = /* @__PURE__ */ new Intl.DateTimeFormat('tr-TR', { timeZone: TZ, day: 'numeric', month: 'long', year: 'numeric', hour: '2-digit', minute: '2-digit' });
+const monthFmt = /* @__PURE__ */ new Intl.DateTimeFormat('tr-TR', { timeZone: TZ, month: 'long', year: 'numeric' });
+const weekdayFmt = /* @__PURE__ */ new Intl.DateTimeFormat('tr-TR', { timeZone: TZ, weekday: 'long' });
+const number = /* @__PURE__ */ new Intl.NumberFormat('tr-TR');
 
 /** Accepts ISO strings, Unix seconds or milliseconds (as numbers or strings). */
 export function toDate(value) {
@@ -33,21 +34,19 @@ export function shiftDay(key, days) {
   return dayKey(date);
 }
 
+/** The seven days of the week around a day, Monday first. */
+export function weekOf(key) {
+  const monday = shiftDay(key, -((fromDayKey(key).getUTCDay() + 6) % 7));
+  return Array.from({ length: 7 }, (_, i) => shiftDay(monday, i));
+}
+
 export const time = (value) => (toDate(value) ? timeFmt.format(toDate(value)) : '');
 export const shortDate = (value) => (toDate(value) ? shortFmt.format(toDate(value)) : '');
 export const longDate = (value) => (toDate(value) ? longFmt.format(toDate(value)) : '');
 export const fullDate = (value) => (toDate(value) ? fullFmt.format(toDate(value)) : '');
+export const monthYear = (value) => (toDate(value) ? monthFmt.format(toDate(value)) : '');
 export const weekday = (value) => (toDate(value) ? weekdayFmt.format(toDate(value)) : '');
 export const num = (value) => number.format(value ?? 0);
-
-/** Archive-style stamp: 24.10.2026 · CMT */
-export function stamp(value = new Date()) {
-  const date = toDate(value);
-  if (!date) return '';
-  const [y, m, d] = dayFmt.format(date).split('-');
-  const wd = new Intl.DateTimeFormat('tr-TR', { timeZone: TZ, weekday: 'short' }).format(date).toLocaleUpperCase('tr-TR');
-  return `${d}.${m}.${y} · ${wd}`;
-}
 
 export function relative(value) {
   const date = toDate(value);
@@ -93,5 +92,20 @@ export function shortId(id = '') {
   return parts.length > 1 ? `${parts.slice(0, -1).join('-')}-${parts.at(-1).slice(0, 6)}` : String(id).slice(0, 10);
 }
 
+/** Text copied from a rich editor carries its marks escaped ("\*\*") and a "\" at the end of its lines. */
+export const unescaped = (text = '') => String(text).replace(/\\([*#|[\]])/g, '$1').replace(/\\(?=\s*(\n|$))/g, '');
+
 /** Previews never show markup or wrapper tags from transcripts. */
-export const plain = (text = '') => String(text).replace(/<[^>]{1,200}>/g, ' ').replace(/\s+/g, ' ').trim();
+export const plain = (text = '') => unescaped(text).replace(/<[^>]{1,200}>/g, ' ').replace(/!?\[([^\]]*)\]\([^)]*\)?/g, '$1').replace(/\*\*|__|`+|^#{1,6}\s/gm, '').replace(/\s+/g, ' ').trim();
+
+/** A title taken from a message is the first words of the text itself; then the text alone is enough. */
+export const titleIsText = (title, text) => Boolean(title && text) && plain(text).startsWith(plain(title).replace(/…$/, '').slice(0, 60));
+
+/** How long until a moment that has not come yet. */
+export function until(value) {
+  const date = toDate(value);
+  if (!date) return '';
+  const minutes = Math.round((date.getTime() - Date.now()) / 60000);
+  if (minutes < 1) return 'birazdan';
+  return minutes < 60 ? `${minutes} dk sonra` : `${Math.round(minutes / 60)} sa sonra`;
+}

@@ -1,12 +1,14 @@
 import React, { useState } from 'react';
 import { ChevronLeft, ChevronRight, FileText } from 'lucide-react';
 import { useQuery } from '../../lib/store.js';
+import { at, filePart } from '../../lib/data.js';
 import { FILE_STATUS } from '../../lib/labels.js';
 import { Skeleton, Empty, Badge, IconButton } from '../../ui/index.jsx';
 
-export function FilePanel({ path }) {
-  const [chunk, setChunk] = useState(0);
-  const { data, error, loading } = useQuery(`file-content?${path}#${chunk}`, '/api/file-content', { query: { path, chunk } });
+export function FilePanel({ file }) {
+  const [path, part] = filePart(file);
+  const [chunk, setChunk] = useState(part);
+  const { data, error, loading } = useQuery(at.file(path, chunk));
   const name = path.split(/[\\/]/).pop();
   return (
     <div style={{ display: 'grid', gap: 14 }}>

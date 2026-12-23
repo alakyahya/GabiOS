@@ -1,28 +1,25 @@
 import React, { useEffect, useState } from 'react';
-import { Search, List, Table2, Pin, Wand2, FileText } from 'lucide-react';
+import { Search, List, Table2, Pin, FileText } from 'lucide-react';
 import { useQuery } from '../../lib/store.js';
+import { at, recordFilters } from '../../lib/data.js';
 import { useLocation, setParams } from '../../lib/router.js';
 import { kindLabel, LIFECYCLE } from '../../lib/labels.js';
-import { num, relative, shortId } from '../../lib/format.js';
-import { Chip, Segmented, StatusBadge, Badge, Agent, Empty, Skeleton, ErrorNotice, Button, useDebounced } from '../../ui/index.jsx';
-import { openPanel } from '../../shell/ui-state.js';
+import { num, plain, relative, shortId, titleIsText } from '../../lib/format.js';
+import { Chip, Segmented, StatusBadge, Agent, Empty, Skeleton, ErrorNotice, Button, useDebounced } from '../../ui/index.jsx';
+import { opens } from '../../shell/ui-state.js';
 
 const STATUS_CHIPS = [['', 'Tümü'], ['Geçerli', 'Geçerli'], ['İncelemede', 'İncelemede'], ['Taslak', 'Taslak']];
 
 export function Records() {
   const location = useLocation();
   const p = location.search;
-  const filters = {
-    q: p.get('q') || '', status: p.get('durum') || '', kind: p.get('tur') || '', project: p.get('proje') || '',
-    lifecycle: p.get('yasam') || 'current', pinned: p.get('sabit') === '1', sort: p.get('sirala') || 'updated',
-  };
+  const filters = recordFilters(p);
   const view = p.get('gorunum') || 'list';
   const [text, setText] = useState(filters.q);
   const q = useDebounced(text, 250);
   useEffect(() => { if (q !== filters.q) setParams({ q }); }, [q]); // eslint-disable-line
   const [limit, setLimit] = useState(60);
-  const key = `v3/records?${new URLSearchParams({ ...filters, pinned: filters.pinned ? '1' : '', limit })}`;
-  const { data, loading, error, reload, refreshing } = useQuery(key, '/api/v3/records', { query: { ...filters, limit } });
+  const { data, loading, error, reload, refreshing } = useQuery(at.records({ ...filters, limit }));
   const facets = data?.facets || {};
   const panel = p.get('panel');
   const kinds = Object.entries(facets.kind || {}).reduce((acc, [k, n]) => { const label = kindLabel(k); acc[label] = acc[label] || { n: 0, raw: k }; acc[label].n += n; return acc; }, {});
@@ -50,7 +47,7 @@ export function Records() {
       </div>
       <ErrorNotice error={error} onRetry={reload} />
       <div className="result-line"><span className="count">{loading ? 'Yükleniyor…' : `${num(data?.total || 0)} kayıt`}</span>{refreshing && !loading && <span className="spinner" />}
-        <select className="select" style={{ width: 160, height: 28, fontSize: 12, marginLeft: 'auto' }} aria-label="Sıralama" value={filters.sort} onChange={(e) => setParams({ sirala: e.target.value === 'updated' ? null : e.target.value })}>
+        <select className="select" style={{ width: 180, marginLeft: 'auto' }} aria-label="Sıralama" value={filters.sort} onChange={(e) => setParams({ sirala: e.target.value === 'updated' ? null : e.target.value })}>
           <option value="updated">Son güncellenen</option><option value="created">Son eklenen</option><option value="title">Başlığa göre</option>
         </select>
       </div>
@@ -62,7 +59,7 @@ export function Records() {
             <thead><tr><th>Başlık</th><th>Tür</th><th>Durum</th><th>Proje</th><th>Kaynak</th><th className="num">Kanıt</th><th>Güncellendi</th></tr></thead>
             <tbody>
               {data.items.map((r) => (
-                <tr key={r.id} onClick={() => openPanel('record', r.id)} aria-selected={panel === `record:${r.id}`}>
+                <tr key={r.id} {...opens('record', r.id)} aria-selected={panel === `record:${r.id}`}>
                   <td style={{ maxWidth: 380 }}><div className="item-title">{r.pinned && <Pin size={11} />} {r.title}</div></td>
                   <td>{kindLabel(r.kind)}</td><td><StatusBadge status={r.status} /></td><td>{r.project}</td>
                   <td><Agent name={r.agent} /></td><td className="num">{r.sources_total}</td><td className="muted">{relative(r.updatedAt)}</td>
@@ -74,16 +71,16 @@ export function Records() {
       ) : (
         <div className="panel list record-list">
           {data.items.map((r) => (
-            <button key={r.id} type="button" className="item record-row" aria-selected={panel === `record:${r.id}`} onClick={() => openPanel('record', r.id)}>
+            <button key={r.id} type="button" className="item record-row" aria-selected={panel === `record:${r.id}`} {...opens('record', r.id)}>
               <span className="item-main">
                 <span className="record-row-top">
-                  <span className="item-title">{r.pinned && <Pin size={12} className="pin-icon" />}{r.title}</span>
+                  <span className="item-title clamp-2">{r.pinned && <Pin size={12} className="pin-icon" />}{plain(titleIsText(r.title, r.excerpt) ? r.excerpt : r.title)}</span>
                 </span>
-                <span className="item-sub clamp-2">{r.excerpt}</span>
+                {!titleIsText(r.title, r.excerpt) && <span className="item-sub clamp-2">{plain(r.excerpt)}</span>}
                 <span className="record-row-meta">
-                  <StatusBadge status={r.status} />
-                  <Badge tone="outline">{kindLabel(r.kind)}</Badge>
-                  {r.reviewed_by === 'auto_triage' && <Badge tone="stamp"><Wand2 size={10} /> Otomatik</Badge>}
+                  {r.status !== 'Geçerli' && <StatusBadge status={r.status} />}
+                  <span>{kindLabel(r.kind)}</span>
+                  {r.reviewed_by === 'auto_triage' && <span>otomatik onaylandı</span>}
                   <span>{r.project}</span>
                   {r.agent && <Agent name={r.agent} />}
                   {r.sources_total > 0 && <span>{r.sources_total} kanıt</span>}
@@ -95,7 +92,7 @@ export function Records() {
           ))}
         </div>
       )}
-      {data && data.total > data.items.length && <div><Button onClick={() => setLimit((l) => Math.min(200, l + 60))} disabled={limit >= 200}>{limit >= 200 ? 'Daha fazlası için aramayı daralt' : `${num(data.total - data.items.length)} kayıt daha yükle`}</Button></div>}
+      {data && data.total > data.items.length && <div><Button onClick={() => setLimit((l) => Math.min(1000, l * 2 + 30))} disabled={limit >= 1000}>{limit >= 1000 ? 'Daha fazlası için aramayı daralt' : `${num(data.total - data.items.length)} kayıt daha yükle`}</Button></div>}
     </div>
   );
 }

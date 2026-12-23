@@ -1,7 +1,7 @@
 /* GabiOS design tokens.
-   Concept: an archive desk. Cool paper greys, ink-black type and one accent borrowed from
-   the violet ink of a date stamp. Colour otherwise encodes provenance: each agent keeps
-   one hue everywhere it appears. */
+   Concept: a tear-off wall calendar. Every day has its own drawing, and the interface wears that day's colour.
+   daylight.js sets --dh, --dc and --dl (hue, chroma, lightness) from the drawing's palette; every tone below follows.
+   Colour otherwise encodes provenance: each agent keeps one hue everywhere it appears. */
 
 @font-face { font-family: 'Schibsted Grotesk'; font-style: normal; font-weight: 400 900; font-display: swap;
   src: url('/assets/fonts/schibsted-grotesk-latin-ext-wght-normal.woff2') format('woff2');
@@ -31,89 +31,100 @@
 
 @layer tokens {
   :root {
+    /* Until a drawing is known: the red of the numbers on a Turkish wall calendar. */
+    --dh: 28; --dc: .17; --dl: .72;
+    --fill: oklch(var(--dl) var(--dc) var(--dh));
+    --fill-deep: oklch(calc(var(--dl) - .09) var(--dc) var(--dh));
+    --on-fill: oklch(.19 .045 var(--dh));
+
     --font-ui: 'Schibsted Grotesk', 'Segoe UI Variable', 'Segoe UI', system-ui, sans-serif;
     --font-read: 'Newsreader', 'Iowan Old Style', Georgia, serif;
     --font-mono: 'IBM Plex Mono', 'Cascadia Mono', Consolas, ui-monospace, monospace;
 
-    --t-micro: 11px;
-    --t-xs: 12px;
-    --t-sm: 13px;
-    --t-base: 14px;
-    --t-md: 15.5px;
-    --t-lg: 18px;
-    --t-xl: 22px;
-    --t-2xl: 28px;
-    --t-3xl: 36px;
+    --t-micro: 12px;
+    --t-xs: 13px;
+    --t-sm: 14px;
+    --t-base: 15px;
+    --t-md: 16.5px;
+    --t-lg: 20px;
+    --t-xl: 25px;
+    --t-2xl: 40px;
+    --t-3xl: 56px;
 
-    --s1: 4px; --s2: 8px; --s3: 12px; --s4: 16px; --s5: 20px; --s6: 24px; --s8: 32px; --s10: 40px; --s12: 48px;
-    --r-xs: 3px; --r-sm: 5px; --r: 7px; --r-lg: 11px;
-    --side: 248px;
-    --inspector: 460px;
-    --row: 40px;
+    --s1: 4px; --s2: 8px; --s3: 12px; --s4: 16px; --s5: 20px; --s6: 24px; --s8: 32px; --s10: 40px; --s12: 56px;
+    --r-xs: 2px; --r-sm: 3px; --r: 3px; --r-lg: 4px;
+    --gutter: clamp(16px, 3vw, 44px);
+    --inspector: 480px;
+    --row: 46px;
     --ease: cubic-bezier(.2, .7, .2, 1);
 
-    /* Paper (light) */
-    --canvas: #f3f4f1;
-    --surface: #ffffff;
-    --surface-2: #ecedea;
-    --surface-3: #e3e5e0;
-    --hover: rgba(24, 26, 32, .045);
-    --selected: rgba(90, 63, 217, .08);
-    --line: #dfe1dc;
-    --line-strong: #c8cbc4;
-    --ink: #16171b;
-    --ink-2: #474a52;
-    --ink-3: #777b84;
-    --ink-4: #a2a6ad;
-    --stamp: #5a3fd9;
-    --stamp-hover: #4a30c7;
-    --stamp-soft: #eeeafc;
-    --stamp-line: #c9bff4;
-    --on-stamp: #ffffff;
-    --ok: #17845a; --ok-soft: #e3f3ea;
-    --warn: #a86a12; --warn-soft: #f8eedb;
-    --risk: #c13a2d; --risk-soft: #fbe7e4;
-    --info: #2a64b5; --info-soft: #e5eefb;
-    --muted-soft: #eceeea;
-    --a-claude: #c8642a; --a-codex: #0d8a68; --a-hermes: #b23a8a; --a-antigravity: #2d68d6;
-    --a-ollama: #5c6470; --a-gemini: #1f8fa6; --a-self: var(--stamp); --a-other: #8a8f98;
-    --shadow-1: 0 1px 2px rgba(22, 23, 27, .06);
-    --shadow-pop: 0 18px 40px -16px rgba(22, 23, 27, .28), 0 2px 8px rgba(22, 23, 27, .08);
-    --scrim: rgba(22, 23, 27, .36);
+    --on-stamp: var(--canvas);
+    --muted-soft: var(--surface-2);
+    --a-self: var(--stamp);
+
+    --canvas: oklch(.967 calc(var(--dc) * .075) var(--dh));
+    --surface: oklch(.99 calc(var(--dc) * .03) var(--dh));
+    --surface-2: oklch(.925 calc(var(--dc) * .13) var(--dh));
+    --surface-3: oklch(.88 calc(var(--dc) * .17) var(--dh));
+    --hover: oklch(.2 .04 var(--dh) / .055);
+    --selected: oklch(.2 .04 var(--dh) / .1);
+    --line: oklch(.2 .04 var(--dh) / .16);
+    --line-strong: oklch(.2 .04 var(--dh) / .36);
+    --ink: oklch(.2 calc(var(--dc) * .2) var(--dh));
+    --ink-2: oklch(.37 calc(var(--dc) * .22) var(--dh));
+    --ink-3: oklch(.49 calc(var(--dc) * .22) var(--dh));
+    --ink-4: oklch(.66 calc(var(--dc) * .2) var(--dh));
+    --stamp: oklch(.45 calc(var(--dc) * .85) var(--dh));
+    --stamp-soft: oklch(.88 calc(var(--dc) * .4) var(--dh));
+    --ok: #0f6e48; --ok-soft: #0f6e4820; --warn: #87530a; --warn-soft: #a8690f24; --risk: #b22a1e; --risk-soft: #b22a1e1c; --info: #1f55a0; --info-soft: #1f55a01c;
+    --a-claude: #b8541c; --a-codex: #0a7a5b; --a-hermes: #a22f7c; --a-antigravity: #2459c2; --a-ollama: #525a66; --a-gemini: #147a8f; --a-other: #6f747d;
+    --shadow-pop: 0 24px 60px -20px oklch(.2 .04 var(--dh) / .45), 0 0 0 1px oklch(.2 .04 var(--dh) / .14);
+    --scrim: oklch(.2 .04 var(--dh) / .45);
     color-scheme: light;
   }
-
   @media (prefers-color-scheme: dark) {
     :root:not([data-theme="light"]) {
-      --canvas: #111215; --surface: #18191d; --surface-2: #202227; --surface-3: #282a30;
-      --hover: rgba(236, 237, 240, .05); --selected: rgba(168, 151, 255, .12);
-      --line: #2a2c32; --line-strong: #3a3d45;
-      --ink: #ecedf0; --ink-2: #b0b3bb; --ink-3: #7c808a; --ink-4: #585c65;
-      --stamp: #a897ff; --stamp-hover: #bcaeff; --stamp-soft: #262142; --stamp-line: #4a3f86; --on-stamp: #120f24;
-      --ok: #4cc28c; --ok-soft: #15291f; --warn: #e2a64a; --warn-soft: #2c2312;
-      --risk: #f07a6c; --risk-soft: #321a17; --info: #6fa3f0; --info-soft: #172338; --muted-soft: #22242a;
-      --a-claude: #ec925c; --a-codex: #3fc79d; --a-hermes: #e070b9; --a-antigravity: #6d9cf2;
-      --a-ollama: #9aa2ae; --a-gemini: #58c3d6; --a-other: #8f949d;
-      --shadow-1: 0 1px 2px rgba(0, 0, 0, .4);
-      --shadow-pop: 0 22px 48px -18px rgba(0, 0, 0, .7), 0 2px 10px rgba(0, 0, 0, .35);
-      --scrim: rgba(0, 0, 0, .55);
-      color-scheme: dark;
+    --canvas: oklch(.2 calc(var(--dc) * .16) var(--dh));
+    --surface: oklch(.26 calc(var(--dc) * .19) var(--dh));
+    --surface-2: oklch(.265 calc(var(--dc) * .19) var(--dh));
+    --surface-3: oklch(.335 calc(var(--dc) * .22) var(--dh));
+    --hover: oklch(.95 .03 var(--dh) / .065);
+    --selected: oklch(.95 .03 var(--dh) / .13);
+    --line: oklch(.95 .03 var(--dh) / .15);
+    --line-strong: oklch(.95 .03 var(--dh) / .36);
+    --ink: oklch(.955 calc(var(--dc) * .08) var(--dh));
+    --ink-2: oklch(.81 calc(var(--dc) * .14) var(--dh));
+    --ink-3: oklch(.69 calc(var(--dc) * .18) var(--dh));
+    --ink-4: oklch(.5 calc(var(--dc) * .2) var(--dh));
+    --stamp: oklch(.82 calc(var(--dc) * .75) var(--dh));
+    --stamp-soft: oklch(.34 calc(var(--dc) * .5) var(--dh));
+    --ok: #5fd39c; --ok-soft: #5fd39c26; --warn: #edb45c; --warn-soft: #edb45c26; --risk: #ff8c7d; --risk-soft: #ff8c7d26; --info: #8bb6f7; --info-soft: #8bb6f726;
+    --a-claude: #f2a070; --a-codex: #57d1aa; --a-hermes: #ea8bc9; --a-antigravity: #86aef8; --a-ollama: #aab1bc; --a-gemini: #6fcfe0; --a-other: #a2a7b0;
+    --shadow-pop: 0 26px 60px -18px rgba(0, 0, 0, .75), 0 0 0 1px oklch(.95 .03 var(--dh) / .16);
+    --scrim: rgba(0, 0, 0, .6);
+    color-scheme: dark;
     }
   }
   :root[data-theme="dark"] {
-    --canvas: #111215; --surface: #18191d; --surface-2: #202227; --surface-3: #282a30;
-    --hover: rgba(236, 237, 240, .05); --selected: rgba(168, 151, 255, .12);
-    --line: #2a2c32; --line-strong: #3a3d45;
-    --ink: #ecedf0; --ink-2: #b0b3bb; --ink-3: #7c808a; --ink-4: #585c65;
-    --stamp: #a897ff; --stamp-hover: #bcaeff; --stamp-soft: #262142; --stamp-line: #4a3f86; --on-stamp: #120f24;
-    --ok: #4cc28c; --ok-soft: #15291f; --warn: #e2a64a; --warn-soft: #2c2312;
-    --risk: #f07a6c; --risk-soft: #321a17; --info: #6fa3f0; --info-soft: #172338; --muted-soft: #22242a;
-    --a-claude: #ec925c; --a-codex: #3fc79d; --a-hermes: #e070b9; --a-antigravity: #6d9cf2;
-    --a-ollama: #9aa2ae; --a-gemini: #58c3d6; --a-other: #8f949d;
-    --shadow-1: 0 1px 2px rgba(0, 0, 0, .4);
-    --shadow-pop: 0 22px 48px -18px rgba(0, 0, 0, .7), 0 2px 10px rgba(0, 0, 0, .35);
-    --scrim: rgba(0, 0, 0, .55);
+    --canvas: oklch(.2 calc(var(--dc) * .16) var(--dh));
+    --surface: oklch(.26 calc(var(--dc) * .19) var(--dh));
+    --surface-2: oklch(.265 calc(var(--dc) * .19) var(--dh));
+    --surface-3: oklch(.335 calc(var(--dc) * .22) var(--dh));
+    --hover: oklch(.95 .03 var(--dh) / .065);
+    --selected: oklch(.95 .03 var(--dh) / .13);
+    --line: oklch(.95 .03 var(--dh) / .15);
+    --line-strong: oklch(.95 .03 var(--dh) / .36);
+    --ink: oklch(.955 calc(var(--dc) * .08) var(--dh));
+    --ink-2: oklch(.81 calc(var(--dc) * .14) var(--dh));
+    --ink-3: oklch(.69 calc(var(--dc) * .18) var(--dh));
+    --ink-4: oklch(.5 calc(var(--dc) * .2) var(--dh));
+    --stamp: oklch(.82 calc(var(--dc) * .75) var(--dh));
+    --stamp-soft: oklch(.34 calc(var(--dc) * .5) var(--dh));
+    --ok: #5fd39c; --ok-soft: #5fd39c26; --warn: #edb45c; --warn-soft: #edb45c26; --risk: #ff8c7d; --risk-soft: #ff8c7d26; --info: #8bb6f7; --info-soft: #8bb6f726;
+    --a-claude: #f2a070; --a-codex: #57d1aa; --a-hermes: #ea8bc9; --a-antigravity: #86aef8; --a-ollama: #aab1bc; --a-gemini: #6fcfe0; --a-other: #a2a7b0;
+    --shadow-pop: 0 26px 60px -18px rgba(0, 0, 0, .75), 0 0 0 1px oklch(.95 .03 var(--dh) / .16);
+    --scrim: rgba(0, 0, 0, .6);
     color-scheme: dark;
   }
-  :root[data-density="compact"] { --row: 34px; }
+  :root[data-density="compact"] { --row: 36px; }
 }

@@ -7,6 +7,7 @@ export const KINDS = {
   Sonuç: 'Sonuç', result: 'Sonuç', verified_result: 'Doğrulanmış sonuç',
   Engel: 'Engel', blocker: 'Engel',
   Not: 'Not', note: 'Not',
+  project: 'Proje',
 };
 export const kindLabel = (kind) => KINDS[kind] || kind || 'Not';
 export const KIND_OPTIONS = ['Karar', 'Tercih', 'Kural', 'Plan', 'Sonuç', 'Engel', 'Not'];
@@ -34,6 +35,22 @@ export const PRIORITY = { high: 'Yüksek', normal: 'Normal', low: 'Düşük' };
 
 export const PROJECT_STATE = {
   unknown: 'Belirtilmedi', planned: 'Planlandı', active: 'Aktif', paused: 'Duraklatıldı', completed: 'Tamamlandı',
+};
+
+/** Why a conversation is filed where it is. */
+export function whyThere(rule, project) {
+  if (!rule) return 'Henüz belli değil; Claude sıradaki okumada bakacak.';
+  if (rule === 'user') return project ? 'Bu projeyi sen seçtin.' : 'Projesiz olduğunu sen söyledin.';
+  if (rule === 'claude') return project ? 'Claude konuşmayı okuyup bu projeye bağladı.' : 'Claude konuşmayı okudu; bir projeye ait değil.';
+  if (!project) return 'Onunla ilgili konuşmalar da projesiz.';
+  return {
+    agent: 'Projeyi konuşmadaki ajan bildirdi.', folder: 'Çalışma klasörünün adından anlaşıldı.', parent: 'Bu konuşmayı başlatan konuşmanın projesi.',
+    place: 'Aynı klasördeki öteki konuşmalardan anlaşıldı.', named: 'Konuşmada geçen klasörlerden anlaşıldı.', order: 'Aynı görevin önceki konuşmalarından anlaşıldı.',
+  }[rule];
+}
+/** Why a card counts as no project. */
+export const NO_PROJECT = {
+  unspoken: 'Yalnız bir klasörün adıydı', merged: 'Başka bir projeyle birleşti', dropped: 'Kâhya listeden çıkardı', user: 'Proje olmadığını sen söyledin',
 };
 
 export const RELATION_TYPES = {

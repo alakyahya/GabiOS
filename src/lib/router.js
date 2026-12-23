@@ -1,26 +1,43 @@
-// History-API router. Routes are plain paths so every screen and record has a real URL.
+// History-API router. Routes are plain paths so every screen and record has a real URL. A new screen is shown together with
+// its data; when that takes longer than a moment, the screen comes first.
 import { useSyncExternalStore, createElement } from 'react';
+import { screen } from './data.js';
+import { ready, warm } from './store.js';
 
+const WAIT = 200;
 const listeners = new Set();
 let current = readLocation();
+let turn = 0;
 
 function readLocation() {
   return { path: decodeURI(location.pathname) || '/', search: new URLSearchParams(location.search) };
 }
+const scroller = () => document.querySelector('.main');
 
-function notify() {
-  current = readLocation();
+async function arrive(top, whole = true) {
+  turn += 1;
+  const mine = turn;
+  const next = readLocation();
+  const answers = whole && ready(screen(next.path, next.search), WAIT);
+  if (answers) await answers;
+  if (mine !== turn) return; // somebody went on meanwhile
+  current = next;
   for (const listener of listeners) listener();
+  if (top !== undefined) queueMicrotask(() => scroller()?.scrollTo({ top })); // React has drawn the new screen by then
 }
 
-window.addEventListener('popstate', notify);
+window.addEventListener('popstate', () => arrive(history.state?.top ?? 0));
 
-export function navigate(to, { replace = false, keepScroll = false } = {}) {
+export function navigate(to, { replace = false, keepScroll = false, whole = true } = {}) {
   const url = new URL(to, location.origin);
-  if (url.pathname + url.search === location.pathname + location.search) return;
-  history[replace ? 'replaceState' : 'pushState'](null, '', url.pathname + url.search);
-  notify();
-  if (!keepScroll) document.querySelector('.main-scroll')?.scrollTo({ top: 0 });
+  const address = url.pathname + url.search;
+  if (address === location.pathname + location.search) return;
+  if (replace) history.replaceState(history.state, '', address);
+  else {
+    history.replaceState({ top: scroller()?.scrollTop || 0 }, ''); // coming back finds the same place
+    history.pushState(null, '', address);
+  }
+  arrive(keepScroll ? undefined : 0, whole);
 }
 
 /** Update query parameters of the current URL without adding history entries. */
@@ -31,7 +48,8 @@ export function setParams(values) {
     else params.set(key, value);
   }
   const query = params.toString();
-  navigate(location.pathname + (query ? `?${query}` : ''), { replace: true, keepScroll: true });
+  // A panel and a month open with their data; a filter follows the hand at once.
+  navigate(location.pathname + (query ? `?${query}` : ''), { replace: true, keepScroll: true, whole: 'panel' in values || 'ay' in values });
 }
 
 export function useLocation() {
@@ -41,24 +59,28 @@ export function useLocation() {
   }, () => current);
 }
 
-/** match('/projeler/:id', '/projeler/abc') -> { id: 'abc' } */
-export function match(pattern, path) {
-  const a = pattern.split('/').filter(Boolean);
-  const b = path.split('/').filter(Boolean);
-  if (a.length !== b.length && !pattern.endsWith('*')) return null;
-  const params = {};
-  for (let i = 0; i < a.length; i += 1) {
-    if (a[i] === '*') return params;
-    if (a[i].startsWith(':')) params[a[i].slice(1)] = b[i];
-    else if (a[i] !== b[i]) return null;
-  }
-  return params;
+let lingering = 0;
+/** For everything that leads somewhere: when the pointer rests on it, the answers behind it are fetched before the click. */
+export function ahead(answers) {
+  const get = () => warm(answers());
+  return {
+    onPointerEnter: () => { clearTimeout(lingering); lingering = setTimeout(get, 60); },
+    onPointerLeave: () => clearTimeout(lingering),
+    onPointerDown: get,
+  };
+}
+
+/** The answers behind a link. */
+export function behind(to) {
+  const url = new URL(to, location.origin);
+  return screen(decodeURI(url.pathname), url.searchParams);
 }
 
 export function Link({ to, children, className, onClick, ...rest }) {
   return createElement('a', {
     href: to,
     className,
+    ...ahead(() => behind(to)),
     ...rest,
     onClick(event) {
       onClick?.(event);

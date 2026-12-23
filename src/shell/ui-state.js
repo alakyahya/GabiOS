@@ -1,6 +1,7 @@
 // Global overlay state: command palette and the composer used for every "new ..." action.
 import { useSyncExternalStore } from 'react';
-import { setParams } from '../lib/router.js';
+import { setParams, ahead } from '../lib/router.js';
+import { panel } from '../lib/data.js';
 import { panelParam } from './nav.js';
 
 const listeners = new Set();
@@ -20,6 +21,8 @@ export const closeComposer = () => set({ composer: null });
 export function openPanel(type, id) {
   setParams({ panel: panelParam(type, id) });
 }
+/** Props for a control that opens a panel; what the panel shows is fetched while the pointer rests on the control. */
+export const opens = (type, id) => ({ ...ahead(() => panel(type, id)), onClick: () => openPanel(type, id) });
 export function closePanel() {
   setParams({ panel: null });
 }

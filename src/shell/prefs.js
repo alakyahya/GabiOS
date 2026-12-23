@@ -34,6 +34,12 @@ export function usePrefs() {
   }, () => prefs);
 }
 
+/** Drawings move unless the person paused them here or asked the system for less motion. */
+export function useMotion() {
+  const prefs = usePrefs();
+  return prefs.motion ?? !matchMedia('(prefers-reduced-motion: reduce)').matches;
+}
+
 export function effectiveTheme(value = prefs.theme) {
   if (value !== 'system') return value;
   return matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';

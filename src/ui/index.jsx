@@ -1,7 +1,9 @@
 import React, { createContext, useCallback, useContext, useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import { AlertTriangle, CheckCircle2, Info, X, Inbox } from 'lucide-react';
 import { agentKey, STATUSES, kindLabel } from '../lib/labels.js';
-import { relative, fullDate } from '../lib/format.js';
+import { relative, fullDate, num } from '../lib/format.js';
+
+export { Prose } from './prose.jsx';
 
 export function Button({ variant, size, icon: Icon, children, className = '', busy, ...rest }) {
   const cls = ['btn', variant && `btn-${variant}`, size && `btn-${size}`, className].filter(Boolean).join(' ');
@@ -89,6 +91,15 @@ export function Notice({ tone = '', icon: Icon = Info, children }) {
   return <div className={`notice ${tone}`}><Icon aria-hidden="true" /><div>{children}</div></div>;
 }
 
+/** Plain figures as label and value lines; a missing row is skipped. */
+export function Facts({ items }) {
+  return (
+    <dl className="facts">
+      {items.filter(Boolean).map(([label, value, note]) => <div key={label}><dt>{label}</dt><dd className="tnum">{value}{note && <small>{note}</small>}</dd></div>)}
+    </dl>
+  );
+}
+
 export function Tabs({ value, onChange, items, label }) {
   const refs = useRef({});
   function onKey(event, index) {
@@ -105,7 +116,7 @@ export function Tabs({ value, onChange, items, label }) {
           aria-selected={value === item.value} tabIndex={value === item.value ? 0 : -1}
           onClick={() => onChange(item.value)} onKeyDown={(e) => onKey(e, index)}>
           {item.label}
-          {item.count !== undefined && <span className="count">{item.count}</span>}
+          {item.count !== undefined && <span className="count">{num(item.count)}</span>}
         </button>
       ))}
     </div>
@@ -128,7 +139,7 @@ export function Segmented({ value, onChange, items, label }) {
 export function Chip({ pressed, count, children, ...rest }) {
   return (
     <button type="button" className="chip" aria-pressed={pressed} {...rest}>
-      {children}{count !== undefined && <span className="count">{count}</span>}
+      {children}{count !== undefined && <span className="count">{num(count)}</span>}
     </button>
   );
 }
@@ -194,15 +205,22 @@ export function ConfirmButton({ children, confirmLabel = 'Emin misin?', onConfir
   );
 }
 
-export function Popover({ anchor, open, onClose, children, align = 'start' }) {
+/** Opens below its button, or above it when there is more room, and never leaves the window. */
+export function Popover({ anchor, open, onClose, children, align = 'start', role = 'menu', label, className = '' }) {
   const ref = useRef(null);
-  const [pos, setPos] = useState(null);
+  const [pos, setPos] = useState({ top: 0, left: 0, opacity: 0 });
   useLayoutEffect(() => {
-    if (!open || !anchor) return;
-    const rect = anchor.getBoundingClientRect();
-    const width = 240;
-    const left = align === 'end' ? Math.max(8, rect.right - width) : Math.min(rect.left, innerWidth - width - 8);
-    setPos({ top: Math.min(rect.bottom + 6, innerHeight - 80), left });
+    if (!open || !anchor || !ref.current) return undefined;
+    const place = () => {
+      const button = anchor.getBoundingClientRect(), { offsetWidth: width, offsetHeight: height } = ref.current;
+      const below = button.bottom + 6 + height <= innerHeight - 8 || button.top < innerHeight - button.bottom;
+      setPos({ top: Math.max(8, below ? Math.min(button.bottom + 6, innerHeight - 8 - height) : button.top - 6 - height),
+        left: Math.max(8, Math.min(align === 'end' ? button.right - width : button.left, innerWidth - 8 - width)) });
+    };
+    place();
+    const sized = new ResizeObserver(place); // a list that arrives later makes it taller
+    sized.observe(ref.current);
+    return () => sized.disconnect();
   }, [open, anchor, align]);
   useEffect(() => {
     if (!open) return undefined;
@@ -212,8 +230,8 @@ export function Popover({ anchor, open, onClose, children, align = 'start' }) {
     document.addEventListener('keydown', onKey);
     return () => { document.removeEventListener('mousedown', onDown); document.removeEventListener('keydown', onKey); };
   }, [open, anchor, onClose]);
-  if (!open || !pos) return null;
-  return <div ref={ref} className="popover" style={pos} role="menu">{children}</div>;
+  if (!open) return null;
+  return <div ref={ref} className={`popover ${className}`} style={pos} role={role} aria-label={label}>{children}</div>;
 }
 
 // ---- Toasts ------------------------------------------------------------------
@@ -254,51 +272,6 @@ export function useDebounced(value, delay = 250) {
     return () => clearTimeout(timer);
   }, [value, delay]);
   return current;
-}
-
-/** Plain-text renderer: paragraphs, lists, code fences. No HTML from records is trusted. */
-export function Prose({ text, className = 'prose' }) {
-  const blocks = [];
-  const lines = String(text || '').replace(/\r\n/g, '\n').split('\n');
-  let i = 0;
-  while (i < lines.length) {
-    const line = lines[i];
-    if (line.startsWith('```')) {
-      const body = [];
-      i += 1;
-      while (i < lines.length && !lines[i].startsWith('```')) body.push(lines[i++]);
-      i += 1;
-      blocks.push(<pre key={blocks.length}><code>{body.join('\n')}</code></pre>);
-      continue;
-    }
-    if (/^\s*([-*•]|\d+[.)])\s+/.test(line)) {
-      const ordered = /^\s*\d+[.)]\s+/.test(line);
-      const items = [];
-      while (i < lines.length && /^\s*([-*•]|\d+[.)])\s+/.test(lines[i])) items.push(lines[i++].replace(/^\s*([-*•]|\d+[.)])\s+/, ''));
-      const Tag = ordered ? 'ol' : 'ul';
-      blocks.push(<Tag key={blocks.length}>{items.map((item, n) => <li key={n}>{inline(item)}</li>)}</Tag>);
-      continue;
-    }
-    if (/^#{1,4}\s+/.test(line)) {
-      blocks.push(<h3 key={blocks.length}>{inline(line.replace(/^#{1,4}\s+/, ''))}</h3>);
-      i += 1;
-      continue;
-    }
-    if (!line.trim()) { i += 1; continue; }
-    const para = [];
-    while (i < lines.length && lines[i].trim() && !lines[i].startsWith('```') && !/^\s*([-*•]|\d+[.)])\s+/.test(lines[i]) && !/^#{1,4}\s+/.test(lines[i])) para.push(lines[i++]);
-    blocks.push(<p key={blocks.length}>{inline(para.join('\n'))}</p>);
-  }
-  return <div className={className}>{blocks}</div>;
-}
-
-function inline(text) {
-  const parts = String(text).split(/(`[^`]+`|\*\*[^*]+\*\*)/g);
-  return parts.map((part, i) => {
-    if (part.startsWith('`') && part.endsWith('`')) return <code key={i}>{part.slice(1, -1)}</code>;
-    if (part.startsWith('**') && part.endsWith('**')) return <strong key={i}>{part.slice(2, -2)}</strong>;
-    return part.split('\n').flatMap((seg, n) => (n ? [<br key={`${i}-${n}`} />, seg] : [seg]));
-  });
 }
 
 /** One broken screen must not blank the whole app. */

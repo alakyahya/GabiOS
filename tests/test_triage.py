@@ -29,10 +29,10 @@ class TriageTests(unittest.TestCase):
         return self.store.note(ident)['triage']['verdict']
 
     def test_verdicts(self):
-        candidate(self.store, 'rule', 'Konuşma tarzımız her zaman samimi bir sohbet havasında olmalı.')
+        candidate(self.store, 'rule', 'Test adları her zaman İngilizce olmalı.')
         candidate(self.store, 'question', 'Bunu her zaman böyle mi yapacağız sence?')
         candidate(self.store, 'oneoff', 'Şimdi kaldığın yerden devam et ve hatayı onar kesinlikle.')
-        candidate(self.store, 'reply', 'Tabi ki böyle yapalım normal oyunda asla çalışmasın bu kanka.')
+        candidate(self.store, 'reply', 'Tamam öyle yapalım, test modunda asla açılmasın bu.')
         candidate(self.store, 'spec', '## My request: aşağıdaki görevleri sırayla yap\n- bir\n- iki\n- üç')
         candidate(self.store, 'log', '30 Eylül: üretim hattı sırada, başarı bekleniyor.', origin='agent_record', kind='result')
         result = triage.run(self.store)
@@ -58,7 +58,7 @@ class TriageTests(unittest.TestCase):
         self.assertEqual(len(survivor['sources']), 2)
 
     def test_undo_returns_to_inbox_and_is_never_retriaged(self):
-        candidate(self.store, 'rule', 'Asla tarayıcı alert kullanma, her zaman sayfa içi bildirim göster.')
+        candidate(self.store, 'rule', 'Testlerde asla gerçek veri kullanma, her zaman uydurma örnek kullan.')
         triage.run(self.store)
         note = self.store.note('rule')
         triage.undo(self.store, 'rule', note['revision'])

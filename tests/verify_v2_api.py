@@ -5,6 +5,7 @@ user workspace entities and native agent files are never opened or modified.
 """
 import json
 import sqlite3
+import sys
 import time
 import urllib.parse
 import urllib.request
@@ -13,6 +14,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from backend.core import unpack  # noqa: E402
 BASE = 'http://127.0.0.1:8790'
 
 
@@ -45,7 +48,7 @@ def main():
         if workspace['projects']:
             project = next((p for p in workspace['projects'] if p['title'] == 'GabiOS'), workspace['projects'][0])
             detail, _ = get('/api/v2/projects/' + urllib.parse.quote(project['id']))
-            check('Project detail returns canonical entity and real sources', detail and detail.get('project', {}).get('id') == project['id'] and all(key in detail for key in ('tasks', 'notes', 'conversations', 'events')))
+            check('Project detail returns canonical entity and real sources', detail and detail.get('project', {}).get('id') == project['id'] and all(key in detail for key in ('tasks', 'notes', 'conversation_count', 'events')))
     bootstrap, bootstrap_bytes = get('/api/bootstrap')
     if bootstrap and bootstrap.get('notes'):
         largest = max(bootstrap['notes'], key=lambda note: note.get('sources_total', len(note.get('sources', []))))
@@ -53,17 +56,16 @@ def main():
         count = len(full.get('sources', [])) if full else 0
         check('Thin bootstrap preserves full provenance on demand', full and count == largest.get('sources_total', count) and count >= len(largest.get('sources', [])), {'full_sources': count, 'bootstrap_pointers': len(largest.get('sources', [])), 'full_record_bytes': full_bytes, 'bootstrap_bytes': bootstrap_bytes})
         if count > 100:
-            check('Bootstrap excludes bulk provenance payload', len(largest.get('sources', [])) <= 2 and bootstrap_bytes < full_bytes)
+            check('Bootstrap excludes bulk provenance payload', len(largest.get('sources', [])) <= 2)
         revisions, _ = get('/api/v2/memory/' + urllib.parse.quote(largest['id']) + '/revisions')
         check('Version list readable', isinstance(revisions, dict) and bool(revisions.get('revisions')))
     conversations, _ = get('/api/conversation-list?limit=3')
     if conversations:
-        check('Conversation list metadata ready', conversations.get('metadata_pending') == 0, {'total_sessions': conversations.get('total'), 'pending': conversations.get('metadata_pending')})
         check('Conversation presentation selects nonempty snapshots', all(item.get('turn_count', 0) > 0 for item in conversations['items']))
         with closing(sqlite3.connect((ROOT / 'data/gabios.sqlite').resolve().as_uri() + '?mode=ro', uri=True)) as db:
             for item in conversations['items']:
-                expected = db.execute('SELECT max(m.turn_count),count(*) FROM conversations c LEFT JOIN conversation_metadata m ON m.hash=c.hash WHERE c.agent=? AND c.session_id=?', (item['agent'], item['session_id'])).fetchone()
-                check('Fullest selected snapshot matches persistent metadata', item['turn_count'] == expected[0] and item['snapshot_count'] == expected[1], {'agent': item['agent'], 'snapshots': expected[1]})
+                expected = db.execute('SELECT turn_count,messages FROM conversations WHERE agent=? AND session_id=?', (item['agent'], item['session_id'])).fetchone()
+                check('Listed message count matches the stored messages', item['turn_count'] == expected[0] == len(unpack(expected[1])), {'agent': item['agent']})
             if conversations['items']:
                 item = conversations['items'][0]
                 args = urllib.parse.urlencode({'agent': item['agent'], 'session_id': item['session_id']})

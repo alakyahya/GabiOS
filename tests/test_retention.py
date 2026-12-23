@@ -2,7 +2,9 @@
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
+from backend import api_v3
 from backend.core import Store
 
 
@@ -33,6 +35,17 @@ class RetentionTests(unittest.TestCase):
         self.assertEqual(count('select count(*) from usage'), 20)
         self.assertEqual([r[0] for r in db.execute("select revision from note_revisions where note_id='n1' order by revision")], [11, 12, 13, 14, 15])
         self.assertEqual(count("select count(*) from note_revisions where note_id='n2'"), 3)
+
+    def test_everything_in_the_data_folder_is_counted(self):
+        api_v3.setup(self.store)
+        for name, size in (('yedek-1', 3000), ('elsewhere', 500)):
+            (self.store.base / name).mkdir()
+            (self.store.base / name / 'x').write_bytes(b'x' * size)
+        with patch('threading.Thread.start', lambda thread: thread.run()):  # measured at once
+            seen = api_v3.storage()
+        self.assertEqual({f['label']: (f['bytes'], f['temporary']) for f in seen['folders']},
+                         {'Konuşmaların veritabanı dışındaki kopyaları': (0, False), 'Elle alınan yedek': (3000, True), 'Diğer': (500, False)})
+        self.assertEqual(seen['total_bytes'], 3500 + sum(d['bytes'] + d['wal_bytes'] for d in seen['databases']))
 
 
 if __name__ == '__main__':

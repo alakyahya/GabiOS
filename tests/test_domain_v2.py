@@ -16,7 +16,7 @@ class DomainTests(unittest.TestCase):
         self.base = Path(self.temp.name)
         self.store = Store(self.base / 'db', self.base / 'vault')
         domain_v2.setup(self.store)
-        workspace.setup(self.store, start_index=False)
+        workspace.setup(self.store)
         app = FastAPI()
         app.include_router(domain_v2.router)
         app.include_router(workspace.router)
@@ -53,7 +53,7 @@ class DomainTests(unittest.TestCase):
         self.store.close()
         self.store = Store(self.base / 'db', self.base / 'vault')
         domain_v2.setup(self.store)
-        workspace.setup(self.store, start_index=False)
+        workspace.setup(self.store)
         persisted = self.client.get('/api/v2/tasks/' + task['id']).json()
         self.assertEqual(persisted['body'], 'Kalıcı görev metni')
         self.assertTrue(persisted['archived'])
@@ -106,11 +106,10 @@ class DomainTests(unittest.TestCase):
             self.assertEqual(response.status_code, 422, response.text)
         self.assertEqual(self.client.patch('/api/v2/people/' + person['id'], json={'body': 'no revision'}).status_code, 422)
 
-    def test_registry_projects_come_from_real_groups_and_rename_does_not_duplicate(self):
+    def test_a_name_on_a_record_makes_no_project_and_a_new_name_takes_the_records_along(self):
         self.store.put_note({'title': 'Gerçek proje kararı', 'body': 'Korunan geçmiş', 'project': 'Kaynak Projesi', 'status': 'Geçerli'})
-        projects = self.client.get('/api/v2/projects').json()['items']
-        self.assertEqual(len(projects), 1)
-        project = projects[0]
+        self.assertEqual(self.client.get('/api/v2/projects').json()['items'], [])
+        project = self.create('projects', {'title': 'Kaynak Projesi'})
         self.assertEqual(project['state'], 'unknown')
         self.assertEqual(project['purpose'], '')
         renamed = self.client.patch('/api/v2/projects/' + project['id'], json={'expectedRevision': project['revision'], 'title': 'Yeni proje adı'})
@@ -118,8 +117,23 @@ class DomainTests(unittest.TestCase):
         self.assertIn('Kaynak Projesi', renamed.json()['aliases'])
         self.assertEqual(len(self.client.get('/api/v2/projects').json()['items']), 1)
         detail = self.client.get('/api/v2/projects/' + project['id']).json()
-        self.assertEqual(detail['notes'][0]['body'], 'Korunan geçmiş')
+        self.assertEqual((detail['notes'][0]['body'], detail['notes'][0]['project']), ('Korunan geçmiş', 'Yeni proje adı'))
         self.assertEqual(self.client.get('/api/v2/workspace').json()['events'][0]['type'], 'workspace_updated')
+
+    def test_a_project_counts_all_its_conversations_and_lists_the_latest_first(self):
+        project = self.create('projects', {'title': 'Kayıkçı'})
+        # Written in another order than they were held, with the times each provider writes.
+        for number, at in enumerate(['1790766000', '2026-10-05T10:00:00Z', '1790762400000', *['2026-01-01T00:00:00Z'] * 200]):
+            self.store.db.execute('INSERT INTO conversations(hash,agent,session_id,title,project,messages,turn_count,updated,last_at) VALUES(?,?,?,?,?,?,1,?,?)',
+                                  (f'h{number}', 'Codex', f's{number}', f'Konu {number}', 'Kayıkçı', '[]', f'2026-11-01T00:00:{number % 60:02}Z', at))
+        self.store.db.commit()
+        detail = self.client.get('/api/v2/projects/' + project['id']).json()
+        self.assertEqual((detail['conversation_count'], detail['last_conversation']['title']), (203, 'Konu 1'))
+        by = lambda **query: self.client.get('/api/conversation-list', params=query).json()
+        self.assertEqual(len(by(limit=180)['items']), 180)
+        for project_ in (project['id'], 'kayıkçı'):  # a page knows the project by its id, a person by its name
+            self.assertEqual([c['title'] for c in by(project=project_, limit=3)['items']], ['Konu 1', 'Konu 0', 'Konu 2'])
+        self.assertIsNone(self.client.get('/api/v2/projects/' + self.create('projects', {'title': 'Boş'})['id']).json()['last_conversation'])
 
     def test_saved_views_persist_exact_filters_and_layout(self):
         view = self.create('views', {'title': 'Açık GabiOS görevleri', 'properties': {'route': 'tasks', 'layout': 'board', 'filters': {'project': 'GabiOS', 'status': 'todo'}, 'columns': ['title', 'status', 'priority']}})
@@ -135,7 +149,6 @@ class DomainTests(unittest.TestCase):
         self.store.capture(short)
         self.store.capture(full)
         self.store.capture(short)
-        workspace.index_metadata(self.store, once=True)
         listing = self.client.get('/api/conversation-list').json()
         self.assertEqual(listing['total'], 1)
         self.assertEqual(listing['items'][0]['turn_count'], 3)

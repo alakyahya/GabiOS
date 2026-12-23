@@ -1,7 +1,8 @@
 """Source-preserving memory lifecycle, optimistic restore, and typed relationships."""
 import json,zlib,difflib,uuid
-from fastapi import APIRouter,HTTPException,Request,Body
+from fastapi import APIRouter,HTTPException,Body
 from .core import Conflict,now,validity
+from .readcache import answer,fresh
 
 router=APIRouter(prefix='/api/v2')
 STORE=None
@@ -16,7 +17,10 @@ def get_note(id):
  except KeyError:raise HTTPException(404,'Kayıt bulunamadı')
 
 def baseline(id):
- n=get_note(id);STORE._snapshot_note(n,'baseline');STORE.db.commit();return n
+ """The record; its present form joins the revisions if it is not among them yet."""
+ n=get_note(id)
+ if not STORE.db.execute('select 1 from note_revisions where note_id=? and revision=?',(id,n.get('revision',1))).fetchone():STORE._snapshot_note(n,'baseline');STORE.db.commit()
+ return n
 
 def snapshot(id,revision):
  baseline(id)
@@ -34,14 +38,18 @@ def conflict(error,id):
  raise HTTPException(409,{'error':str(error),'current':lean(get_note(id))})
 
 @router.get('/memory/{id}/revisions')
-def revisions(id:str):
+def revisions_answer(id:str):return fresh(STORE,('notes',),lambda:revisions(id))
+
+def revisions(id):
  with STORE.lock:
   current=baseline(id)
   rows=STORE.db.execute('select revision,at,actor,title,status from note_revisions where note_id=? order by revision desc',(id,)).fetchall()
   return {'id':id,'currentRevision':current.get('revision',1),'revisions':[dict(r) for r in rows]}
 
 @router.get('/memory/{id}/revisions/{revision}')
-def revision(id:str,revision:int,compareTo:int|None=None):
+def revision_answer(id:str,revision:int,compareTo:int|None=None):return fresh(STORE,('notes',),lambda:difference(id,revision,compareTo))
+
+def difference(id,revision,compareTo=None):
  with STORE.lock:
   n=snapshot(id,revision);other=snapshot(id,compareTo) if compareTo is not None else get_note(id)
   changes=[]
@@ -101,11 +109,13 @@ def supersede(id:str,data:dict=Body(...)):
   return {'note':lean(updated),'relationship':edge}
 
 @router.get('/relationships')
-def relationships(id:str='',type:str=''):
- with STORE.lock:
-  if id:get_note(id)
-  rows=STORE.db.execute('select * from relationships where (?="" or from_id=? or to_id=?) and (?="" or type=?) order by updated desc',(id,id,id,type,type)).fetchall()
-  return {'relationships':[dict(r) for r in rows],'types':sorted(RELATION_TYPES)}
+def relationships_answer(id:str='',type:str=''):
+ if id:get_note(id)
+ return answer(STORE,('relationships',id,type),('relationships',),lambda:relationships(id,type))
+
+def relationships(id='',type=''):
+ rows=STORE.reader().execute("select * from relationships where (?='' or from_id=? or to_id=?) and (?='' or type=?) order by updated desc",(id,id,id,type,type)).fetchall()
+ return {'relationships':[dict(r) for r in rows],'types':sorted(RELATION_TYPES)}
 
 @router.post('/relationships')
 def relationship(data:dict=Body(...)):
@@ -121,12 +131,13 @@ def remove_relationship(id:str):
   STORE.db.execute('delete from relationships where id=?',(id,));STORE.db.commit();STORE.event('relationship_removed',dict(row));return {'removed':id}
 
 @router.get('/memory-health')
+def memory_health_answer():return answer(STORE,'memory-health',('notes','relationships'),memory_health)
+
 def memory_health():
- with STORE.lock:
-  notes=[n for n in STORE.summary_notes() if not n.get('entity_type')];counts={}
-  for n in notes:
-   key='superseded' if n.get('superseded_by') else 'excluded' if n.get('excluded_curation') else n['validity'] if n['validity']!='current' else 'valid' if n['status']=='Geçerli' else 'review' if n['status']=='İncelemede' else 'draft'
-   counts[key]=counts.get(key,0)+1
-  issues=[{'id':n['id'],'title':n['title'],'issue':'Geçerli kaydın kaynak referansı yok'} for n in notes if n['status']=='Geçerli' and not n.get('sources_total') and not n.get('superseded_by')]
-  contradictions=STORE.db.execute("select * from relationships where type='contradicts'").fetchall()
-  return {'counts':counts,'total':len(notes),'issues':issues,'contradictions':[dict(r) for r in contradictions],'snapshotCoverage':STORE.db.execute('select count(distinct note_id) from note_revisions').fetchone()[0],'rule':'Tarihsel adaylar otomatik onaylanmaz; çelişkiler insan incelemesi bekler.'}
+ notes=[n for n in STORE.records() if not n.get('entity_type')];counts={};db=STORE.reader()
+ for n in notes:
+  key='superseded' if n.get('superseded_by') else 'excluded' if n.get('excluded_curation') else n['validity'] if n['validity']!='current' else 'valid' if n['status']=='Geçerli' else 'review' if n['status']=='İncelemede' else 'draft'
+  counts[key]=counts.get(key,0)+1
+ issues=[{'id':n['id'],'title':n['title'],'issue':'Geçerli kaydın kaynak referansı yok'} for n in notes if n['status']=='Geçerli' and not n.get('sources_total') and not n.get('superseded_by')]
+ contradictions=db.execute("select * from relationships where type='contradicts'").fetchall()
+ return {'counts':counts,'total':len(notes),'issues':issues,'contradictions':[dict(r) for r in contradictions],'snapshotCoverage':db.execute('select count(distinct note_id) from note_revisions').fetchone()[0],'rule':'Tarihsel adaylar otomatik onaylanmaz; çelişkiler insan incelemesi bekler.'}

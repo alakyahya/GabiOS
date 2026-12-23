@@ -1,50 +1,35 @@
-import os,json,time,threading,logging,asyncio,secrets
-from pathlib import Path
+import sys,json,re,threading,logging,secrets
+import anyio.to_thread
 from contextlib import asynccontextmanager
+from datetime import datetime
+from itertools import islice
+from logging.handlers import RotatingFileHandler
 from fastapi import FastAPI,Request,HTTPException,Body
-from fastapi.responses import HTMLResponse
-from fastapi.responses import FileResponse,StreamingResponse,JSONResponse
+from fastapi.responses import HTMLResponse,JSONResponse
 from fastapi.staticfiles import StaticFiles
-from watchdog.observers import Observer
-from watchdog.events import FileSystemEventHandler
-from .core import Store,ROOT,DATA,now,Conflict,LOG,redact
+from .core import Store,ROOT,DATA,ISTANBUL,now,Conflict,LOG
+from .door import Door,events
+from .readcache import answer
 from .paths import owner_name
-from .sources import digest,compact,source_origin,codex_metadata
+from .sources import WRAPPER,automatic,digest,compact,source_origin,codex_metadata,unwrapped
 from .calendar_index import router as calendar_router,setup as setup_calendar
 from .file_catalog import router as file_router,setup as setup_files
-from .paths import home,workspace
+from .keeper import Keeper
 
 PORT=8790
-logging.basicConfig(level=logging.INFO,format='%(asctime)s %(levelname)s %(message)s',handlers=[logging.FileHandler(DATA/'service.log',encoding='utf-8')])
-store=Store();stop=threading.Event();scan_request=threading.Event();token_path=DATA/'api-token.txt'
+sys.setswitchinterval(0.0005)  # a page asking during a scan gets its turn at once instead of after 5 ms
+logging.basicConfig(level=logging.INFO,format='%(asctime)s %(levelname)s %(message)s',handlers=[RotatingFileHandler(DATA/'service.log',maxBytes=5_000_000,backupCount=2,encoding='utf-8')])
+store=Store();keeper=Keeper(store);stop=threading.Event();token_path=DATA/'api-token.txt'
 if token_path.exists():TOKEN=token_path.read_text().strip()
 else:TOKEN=secrets.token_urlsafe(32);token_path.write_text(TOKEN)
-def worker():
- first=True;last_full=0;last_scan=0
- while not stop.is_set():
-  try:
-   store.import_vault()
-   if first or scan_request.is_set() or time.monotonic()-last_scan>30:
-    full=first or scan_request.is_set() or time.monotonic()-last_full>60
-    scan_request.clear()
-    store.scan(full=full);first=False;last_scan=time.monotonic()
-    if full:last_full=time.monotonic()
-   if time.monotonic()-store._last_maintenance>3600 and not store.status.get('running'):store.maintenance()
-  except Exception:
-   LOG.exception('memory worker failed');store.status.update(phase='hata',running=False)
-  stop.wait(2)
-class NewHistorySource(FileSystemEventHandler):
- def on_created(self,event):
-  if event.is_directory or Path(event.src_path).suffix.lower() in ('.jsonl','.json','.sqlite','.db'):scan_request.set()
-
-def watch_history():
- observer=Observer();handler=NewHistorySource();watched=0
- roots=[(home(r'.claude\projects'),True),(home(r'.codex'),False),(home(r'.codex\sessions'),True),(home(r'.gemini\antigravity\brain'),True),(home(r'.gemini\antigravity\conversations'),True),(home(r'.gemini\antigravity-cli'),True),(home(r'AppData\Local\hermes'),False),(home(r'AppData\Local\hermes\logs'),True),(home(r'AppData\Local\Ollama'),False),(home(r'.ollama'),False)]
- for path,recursive in roots:
-  if Path(path).is_dir():
-   try:observer.schedule(handler,path,recursive=recursive);watched+=1
-   except OSError:LOG.exception('history watcher unavailable: %s',path)
- observer.start();store.status.update(watching=watched,discovery_interval_seconds=60);return observer
+def warm_up():
+ """Work out what the first page needs before somebody opens it."""
+ day=datetime.now(ISTANBUL).date().isoformat();month=day[:7]
+ for build in (overview_answer,workspace_answer,lambda:day_summary.day_summary_answer(day),lambda:month_answer(month),lambda:year_answer(int(day[:4])),
+               projects.stats_answer,lambda:day_art.day_answer(day),lambda:day_art.month_answer(month),day_art.status_answer,lambda:triage_answer(1),conversation_list_answer):
+  try:build()
+  except Exception:LOG.exception('warm-up failed')
+def worker():warm_up();keeper.run(stop)
 @asynccontextmanager
 async def lifespan(app):
  # The listening port plus an exclusive local lock prevents duplicate services.
@@ -52,64 +37,56 @@ async def lifespan(app):
  import msvcrt
  try:msvcrt.locking(handle.fileno(),msvcrt.LK_NBLCK,1)
  except OSError:raise RuntimeError('GabiOS memory service is already running')
- observer=watch_history();thread=threading.Thread(target=worker,daemon=True,name='memory-worker');thread.start();setup_calendar(store);setup_files(store);LOG.info('GabiOS started')
+ anyio.to_thread.current_default_thread_limiter().total_tokens=8  # every worker thread keeps its own database connections open
+ setup_calendar(store);setup_files(store);thread=threading.Thread(target=worker,daemon=True,name='memory-worker');thread.start();LOG.info('GabiOS started')
  try:yield
- finally:stop.set();observer.stop();observer.join(3);thread.join(5);handle.seek(0);msvcrt.locking(handle.fileno(),msvcrt.LK_UNLCK,1);handle.close()
+ finally:stop.set();thread.join(5);handle.seek(0);msvcrt.locking(handle.fileno(),msvcrt.LK_UNLCK,1);handle.close()
 app=FastAPI(title='GabiOS',lifespan=lifespan)
-@app.middleware('http')
-async def local_only(request:Request,call_next):
- host=request.headers.get('host','').split(':')[0];origin=request.headers.get('origin')
- if host not in ('127.0.0.1','localhost','testserver'):return JSONResponse({'error':'Only loopback access is supported'},status_code=403)
- if origin and origin not in (f'http://127.0.0.1:{PORT}',f'http://localhost:{PORT}'):
-  return JSONResponse({'error':'Origin not allowed'},status_code=403)
- if request.method in ('POST','PATCH','PUT','DELETE') and request.url.path.startswith('/api/') and request.url.path not in ('/api/chat','/api/show') and request.headers.get('x-gabios-token')!=TOKEN:
-  return JSONResponse({'error':'Missing local write token'},status_code=403)
- return await call_next(request)
+app.add_middleware(Door,store=store,token=TOKEN,port=PORT)
 @app.get('/api/health')
 def health():return {'ok':True,'name':'GabiOS','time':now(),'revision':store.revision,'status':store.status}
 def status_brief():return {k:store.status.get(k) for k in ('phase','running','sources_total','sources_done','conversations','notes','review','errors','last_scan','last_changes','watching')}
 @app.get('/api/bootstrap')
 def bootstrap():
- with store.lock:
-  notes=[n for n in store.summary_notes(include_archived=False) if not n.get('excluded_curation')]
-  return {'notes':notes,'projects':sorted({n['project'] for n in notes}),'status':store.status.copy(),'revision':store.revision,'mode':'live','vault':str(store.vault),'workspaceVersion':3}
+ notes=store.records(archived=False)
+ return {'notes':notes,'projects':sorted({n['project'] for n in notes}),'status':store.status.copy(),'revision':store.revision,'mode':'live','vault':str(store.vault),'workspaceVersion':3}
 @app.get('/api/sources')
 def sources():return store.sources()
 @app.get('/api/notes/{id}')
 def get_note(id):
- try:
-  with store.lock:return store.note(id)
- except KeyError:raise HTTPException(404,'Kayıt bulunamadı')
+ row=store.reader().execute('select data from notes where id=?',(id,)).fetchone()
+ if not row:raise HTTPException(404,'Kayıt bulunamadı')
+ return json.loads(row[0])
 @app.get('/api/conversations/{sha}')
 def conversation(sha):
- try:
+ def build():
   item=store.conversation(sha);origin=source_origin(item);item['source_origin']=origin
+  link=store.reader().execute('select rule,held from conversation_links where agent=? and session_id=?',(item['agent'],item['session_id'])).fetchone()
+  item['project_rule'],item['held']=link or ('','')
   for turn in item['turns']:
-   if turn['role']=='user':turn['source_origin']=origin.copy()
+   if turn['role']=='user':
+    turn['source_origin']={**origin,'kind':'agent_task'} if automatic(turn) else origin
+    if WRAPPER.match(turn['text']):turn['said']=unwrapped(turn['text'])  # '' when all of it was written by a program
   return item
+ try:return answer(store,('conversation',sha),('conversations','projects'),build)
  except KeyError:raise HTTPException(404,'Kaynak bulunamadı')
 @app.get('/api/context')
 def context(query:str='',project:str='Tümü',budget:int=2000,agent:str='unknown'):return store.context(query,project,budget,agent)
 @app.get('/api/evidence/find')
 def find_evidence(quote:str,agent:str=''):
  if len(quote)<12:raise HTTPException(422,'En az 12 karakterlik birebir alıntı gerekli')
- results=[]
- try:metadata=codex_metadata()
+ found=list(islice(store.quoted(quote,agent),20))
+ try:metadata=codex_metadata([row['session_id'] for row,_,_ in found])
  except Exception:metadata={}
- with store.lock:
-  needle=json.dumps(quote,ensure_ascii=False)[1:-1].replace('!','!!').replace('%','!%').replace('_','!_')
-  rows=store.db.execute("select hash,agent,session_id,title,cwd,messages from conversations where (?='' or agent=?) and messages like ? escape '!' limit 100",(agent,agent,'%'+needle+'%')).fetchall()
-  for row in rows:
-   for i,t in enumerate(json.loads(row['messages'])):
-    if quote in t['text']:results.append({'conversation':row['hash'],'agent':row['agent'],'session_id':row['session_id'],'title':row['title'],'project_path':row['cwd'],'turn':i,'role':t['role'],'quote':quote,'source_origin':source_origin(dict(row),t,metadata)})
- return {'matches':results[:20],'exact':True}
+ return {'matches':[{'conversation':row['hash'],'agent':row['agent'],'session_id':row['session_id'],'title':row['title'],'project_path':row['cwd'],'turn':i,'role':t['role'],'quote':quote,
+  'source_origin':source_origin({k:row[k] for k in ('agent','session_id','title','cwd')},t,metadata)} for row,i,t in found],'exact':True}
 @app.get('/api/usage')
 def usage():
- with store.lock:return [dict(r) for r in store.db.execute('select * from usage order by id desc limit 100')]
+ return [dict(r) for r in store.reader().execute('select * from usage order by id desc limit 100')]
 @app.get('/api/history')
 def history(query:str,agent:str='',limit:int=6):return store.search_history(query,agent,limit)
 @app.post('/api/scan')
-def scan():scan_request.set();return {'queued':True}
+def scan():keeper.asked.set();return {'queued':True}
 @app.post('/api/notes')
 def create(n:dict=Body(...)):
  if not n.get('title') or not n.get('body'):raise HTTPException(422,'Başlık ve içerik gerekli')
@@ -136,7 +113,6 @@ def propose(data:dict=Body(...)):
  except (KeyError,IndexError,ValueError):raise HTTPException(422,'Source turn not found')
  if evidence['quote'] not in turn['text']:raise HTTPException(422,'Quote does not match the source; not saved')
  # Evidence is checked, but ambiguous proposals never become an approved fact automatically.
- import re
  from .sources import noise
  certainty=data.pop('certainty','candidate');origin=source_origin(c,turn)
  if certainty=='explicit_user_decision' and (origin.get('kind')=='agent_task' or c['agent']=='Codex' and origin.get('kind')!='human'):
@@ -148,7 +124,9 @@ def propose(data:dict=Body(...)):
   # Exact retries share one record. Current edits survive a repeated historical proposal.
   data['id']='MEM-R-'+digest(compact([data.get(k,'') for k in ('project','kind','title','body')]+[c['agent'],c['session_id'],evidence['quote']]))[:20]
   with store.lock:
-   existing=next((n for n in store.all_notes() if n['id']==data['id'] or (not n.get('superseded_by') and not n.get('excluded_curation') and all(n.get(k)==data.get(k) for k in ('project','kind','title','body')) and n.get('quote')==evidence['quote'])),None)
+   # The shared rows leave the quote out, so the few records with the same text are read whole.
+   same=[n['id'] for n in store.records() if n['id']==data['id'] or (not n.get('superseded_by') and not n.get('excluded_curation') and all(n.get(k)==data.get(k) for k in ('project','kind','title','body')))]
+   existing=next((n for n in map(store.note,same) if n['id']==data['id'] or n.get('quote')==evidence['quote']),None)
    if existing:
     same_body=all(existing.get(k)==data.get(k) for k in ('project','kind','title','body'))
     if explicit and same_body and existing['status']=='İncelemede' and not existing.get('reviewed_by'):
@@ -158,29 +136,25 @@ def propose(data:dict=Body(...)):
  except Conflict as e:return JSONResponse({'error':str(e),'current':store.note(data['id'])},status_code=409)
  except ValueError as e:raise HTTPException(422,str(e))
 @app.get('/api/events')
-async def events(request:Request):
- async def stream():
-  last_revision=None;last_phase=None;beat=0
-  while not await request.is_disconnected():
-   # Data changes and scan progress are separate events; clients refetch only on 'update'.
-   if store.revision!=last_revision:
-    last_revision=store.revision;yield 'event: update\ndata: '+json.dumps({'revision':store.revision})+'\n\n'
-   phase=(store.status.get('phase'),store.status.get('running'))
-   if phase!=last_phase or beat%15==0:
-    last_phase=phase;yield 'event: status\ndata: '+json.dumps(status_brief(),ensure_ascii=False)+'\n\n'
-   else:yield ': heartbeat\n\n'
-   beat+=1;await asyncio.sleep(2)
- return StreamingResponse(stream(),media_type='text/event-stream',headers={'Cache-Control':'no-cache','X-Accel-Buffering':'no'})
-def index_page():
+async def changes(request:Request):return events(store,request,status_brief)
+def index_page(name='index.html'):
  # The write token reaches only same-origin pages; cross-origin reads are blocked by the browser.
- html=(ROOT/'dist'/'index.html').read_text(encoding='utf-8').replace('</head>',f'<meta name="gabios-token" content="{TOKEN}"></head>',1)
+ html=(ROOT/'dist'/name).read_text(encoding='utf-8').replace('</head>',f'<meta name="gabios-token" content="{TOKEN}"></head>',1)
  return HTMLResponse(html,headers={'Cache-Control':'no-store'})
 @app.get('/')
-def index():return index_page()
-if (ROOT/'dist'/'assets').exists():app.mount('/assets',StaticFiles(directory=ROOT/'dist'/'assets'),name='assets')
+async def index():return index_page()
+@app.get('/film',include_in_schema=False)
+async def film_page():return index_page('film.html')
+class HashedFiles(StaticFiles):
+ # Scripts and styles carry a content hash in their name, so a reload need not ask for them again. Font names do not.
+ def file_response(self,full_path,*args,**kwargs):
+  response=super().file_response(full_path,*args,**kwargs)
+  response.headers['Cache-Control']='public, max-age=604800' if str(full_path).endswith('.woff2') else 'public, max-age=31536000, immutable'
+  return response
+if (ROOT/'dist'/'assets').exists():app.mount('/assets',HashedFiles(directory=ROOT/'dist'/'assets'),name='assets')
 from .ollama_bridge import router as ollama_router,setup as setup_ollama
 setup_ollama(store);app.include_router(ollama_router)
-from .workspace import router as workspace_router,setup as setup_workspace
+from .workspace import router as workspace_router,setup as setup_workspace,conversation_list_answer
 setup_workspace(store);app.include_router(workspace_router)
 app.include_router(calendar_router)
 app.include_router(file_router)
@@ -188,7 +162,7 @@ from . import day_summary,day_covers
 day_summary.setup(store);app.include_router(day_summary.router)
 day_covers.setup(store);app.include_router(day_covers.router)
 
-from .domain_v2 import router as domain_router,setup as setup_domain
+from .domain_v2 import router as domain_router,setup as setup_domain,workspace_answer
 from .memory_v2 import router as memory_router,setup as setup_memory
 from .search_v2 import router as search_router,setup as setup_search
 from .agent_protocol_v2 import router as protocol_router,setup as setup_protocol
@@ -205,7 +179,7 @@ setup_protocol(store,validated_proposal);app.include_router(protocol_router)
 
 @app.get('/api/v2/archived-memory')
 def archived_memory():
- return {'items':[n for n in store.summary_notes() if n.get('archived') and not n.get('entity_type')]}
+ return {'items':[n for n in store.records() if n.get('archived') and not n.get('entity_type')]}
 
 @app.post('/api/v2/review')
 def review_batch(data:dict=Body(...)):
@@ -223,15 +197,17 @@ def review_batch(data:dict=Body(...)):
 
 app.include_router(domain_router)
 
-from .api_v3 import router as v3_router,setup as setup_v3
+from .api_v3 import router as v3_router,setup as setup_v3,overview_answer,month_answer,year_answer,triage_answer
 setup_v3(store);app.include_router(v3_router)
-from . import day_art,steward,projects_scan
-projects_scan.setup(store);app.include_router(projects_scan.router)
+from . import art_film,day_art,project_reader,projects,steward
+projects.setup(store);app.include_router(projects.router)
+project_reader.setup(store);app.include_router(project_reader.router)
+art_film.setup(store);app.include_router(art_film.router)
 day_art.setup(store);app.include_router(day_art.router)
 steward.setup(store);app.include_router(steward.router)
 
 @app.get('/{path:path}',include_in_schema=False)
-def client_route(path:str):
+async def client_route(path:str):
  # Interface routes are client-side; unknown API paths stay 404.
  if path.startswith(('api/','assets/')):raise HTTPException(404,'Bulunamadı')
  return index_page()

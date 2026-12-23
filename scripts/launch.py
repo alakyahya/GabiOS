@@ -20,4 +20,7 @@ if __name__=='__main__':
  import uvicorn,asyncio
  # The IOCP accept loop can stop after WinError 64 on Windows; the selector loop does not.
  if sys.platform=='win32':asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
- uvicorn.run('backend.server:app',host='127.0.0.1',port=8790,log_config=None,access_log=False,loop='none')
+ class Server(uvicorn.Server):
+  async def main_loop(self):
+   while not await self.on_tick(0):await asyncio.sleep(1)  # by itself it asks ten times a second whether it should stop
+ Server(uvicorn.Config('backend.server:app',host='127.0.0.1',port=8790,log_config=None,access_log=False,loop='none')).run()

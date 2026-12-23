@@ -3,11 +3,9 @@
 1. gabios.sqlite: keeps one current snapshot per agent session. Every retired
    snapshot hash stays resolvable through conversation_aliases, so evidence
    references in records keep working. Record evidence is remapped and deduplicated.
-2. calendar.sqlite and unified-search.sqlite are derived indexes: they are deleted
-   and rebuilt by the service.
-3. file-catalog.sqlite: drops rows of skipped technical folders and the text of
-   generated/bulky files, then VACUUM.
-4. vault-revisions: keeps the newest revisions per Markdown page.
+2. calendar.sqlite and files.sqlite are derived indexes: they are deleted and
+   rebuilt by the service, like the words of the conversations.
+3. vault-revisions: keeps the newest revisions per Markdown page.
 
 The original gabios.sqlite is renamed (not deleted) until --finalize is given.
 """
@@ -18,7 +16,6 @@ import sqlite3
 import sys
 import time
 import urllib.request
-import zlib
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -50,7 +47,7 @@ def source_key(s):
 
 
 SKIP_TABLES = {'conversations', 'history_indexed', 'conversation_metadata'}
-SKIP_PREFIXES = ('history_search', 'note_search', 'sqlite_')
+SKIP_PREFIXES = ('history_search', 'note_search', 'sqlite_')  # word lists; the service makes its own
 
 
 def compact_conversations():
@@ -81,9 +78,6 @@ def compact_conversations():
     dst.executescript('''
       CREATE TABLE conversations(hash TEXT PRIMARY KEY,agent TEXT,session_id TEXT,title TEXT,cwd TEXT,created TEXT,messages TEXT,archive_path TEXT,project TEXT DEFAULT '',complete INTEGER DEFAULT 1,turn_count INTEGER DEFAULT 0,capture_id TEXT DEFAULT '',updated TEXT DEFAULT '',UNIQUE(agent,session_id));
       CREATE TABLE conversation_aliases(hash TEXT PRIMARY KEY,target TEXT NOT NULL);
-      CREATE TABLE history_indexed(hash TEXT PRIMARY KEY);
-      CREATE VIRTUAL TABLE note_search USING fts5(id UNINDEXED,title,body,project,tags,tokenize='unicode61');
-      CREATE VIRTUAL TABLE history_search USING fts5(hash UNINDEXED,turn_idx UNINDEXED,agent UNINDEXED,session_id UNINDEXED,title,text,role UNINDEXED,tokenize='unicode61');
     ''')
     dst.execute('ATTACH DATABASE ? AS old', (str(old_path),))
     for name in copied:
@@ -129,9 +123,6 @@ def compact_conversations():
                     (row['hash'], row['agent'], row['session_id'], row['title'], row['cwd'], row['created'], row['messages'],
                      row['archive_path'], row['project'] or '', 1 if '"complete":true' in (row['head'] or '') else 0,
                      len(turns), capture_ids.get(sha, ''), stamp))
-        dst.executemany('insert into history_search values(?,?,?,?,?,?,?)',
-                        [(sha, i, row['agent'], row['session_id'], row['title'], t.get('text', ''), t.get('role', '')) for i, t in enumerate(turns)])
-        dst.execute('insert into history_indexed values(?)', (sha,))
         turns_cache[sha] = [t.get('text', '') for t in turns]
         done += 1
         if done % 200 == 0:
@@ -140,7 +131,7 @@ def compact_conversations():
     dst.executemany('insert into conversation_aliases values(?,?)', alias.items())
     dst.execute("update captures set hash=coalesce((select target from conversation_aliases a where a.hash=captures.hash),hash),duplicate_of=null,proof=''")
     dst.commit()
-    log('Konuşmalar ve arama dizini yazıldı')
+    log('Konuşmalar yazıldı')
 
     # Record evidence: point at the retained snapshot and drop repeated evidence.
     changed = removed = 0
@@ -170,8 +161,6 @@ def compact_conversations():
             note['sources'] = kept
             dst.execute('update notes set data=? where id=?', (compact(note), row['id']))
             changed += 1
-    dst.execute("""insert into note_search select json_extract(data,'$.id'),json_extract(data,'$.title'),json_extract(data,'$.body'),
-                   json_extract(data,'$.project'),coalesce((select group_concat(value,' ') from json_each(data,'$.tags')),'') from notes""")
     dst.commit()
     log(f'Kayıt kanıtları: {changed} kayıt güncellendi, {removed} tekrar eden kaynak çıkarıldı')
 
@@ -191,7 +180,6 @@ def compact_conversations():
         'conversations': dst.execute('select count(*) from conversations').fetchone()[0],
         'aliases': dst.execute('select count(*) from conversation_aliases').fetchone()[0],
         'notes': dst.execute('select count(*) from notes').fetchone()[0],
-        'history_rows': dst.execute('select count(*) from history_search').fetchone()[0],
     }
     assert counts['notes'] == src.execute('select count(*) from notes').fetchone()[0]
     dst.execute('PRAGMA journal_mode=WAL')
@@ -208,7 +196,7 @@ def compact_conversations():
 
 def reset_derived():
     removed = []
-    for name in ('calendar.sqlite', 'unified-search.sqlite'):
+    for name in ('calendar.sqlite', 'files.sqlite', 'file-catalog.sqlite', 'unified-search.sqlite'):
         for suffix in ('', '-wal', '-shm'):
             p = DATA / (name + suffix)
             if p.exists():
@@ -216,36 +204,6 @@ def reset_derived():
                 removed.append(p.name)
     log('Türetilmiş dizinler silindi:', removed)
     return removed
-
-
-def compact_catalog():
-    from backend.file_catalog import generated
-    path = DATA / 'file-catalog.sqlite'
-    if not path.exists():
-        return None
-    db = sqlite3.connect(path, timeout=60)
-    db.execute('pragma wal_checkpoint(TRUNCATE)')
-    excluded = db.execute("select count(*) from files where status='excluded_technical'").fetchone()[0]
-    db.execute("delete from chunks where path in (select path from files where status='excluded_technical')")
-    db.execute("delete from files where status='excluded_technical'")
-    db.commit()
-    log('Teknik klasör satırları silindi:', excluded)
-    demoted = 0
-    rows = db.execute("select path from files where status in ('text_indexed','partial_text')").fetchall()
-    for (path,) in rows:
-        reason = generated(Path(path))
-        if reason:
-            db.execute('delete from chunks where path=?', (path,))
-            db.execute("update files set status='generated_metadata',detail=?,version='' where path=?", (reason, path))
-            demoted += 1
-    db.commit()
-    log('Üretilmiş/büyük metin içeriği indeksten çıkarıldı:', demoted)
-    log('VACUUM (dosya kataloğu)')
-    db.execute('VACUUM')
-    check = db.execute('pragma quick_check').fetchone()[0]
-    db.close()
-    assert check == 'ok', check
-    return {'technical_rows_removed': excluded, 'generated_text_removed': demoted}
 
 
 def prune_revisions(keep=40):
@@ -278,7 +236,6 @@ def main():
     report = {'started': datetime.now(timezone.utc).isoformat()}
     report['conversations'] = compact_conversations()
     report['derived_reset'] = reset_derived()
-    report['catalog'] = compact_catalog()
     report['revisions_removed'] = prune_revisions()
     report['elapsed_seconds'] = round(time.monotonic() - started, 1)
     (DATA / 'storage-compaction.json').write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding='utf-8')

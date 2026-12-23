@@ -10,7 +10,7 @@ export const AREAS = [
   { key: 'system', path: '/sistem', label: 'Sistem', icon: Activity, match: (p) => p.startsWith('/sistem') },
 ];
 
-export const areaFor = (path) => AREAS.find((a) => a.match(path)) || AREAS[0];
+export const areaFor = (path) => AREAS.find((a) => a.match(path));
 
 export const panelParam = (type, id) => `${type}:${id}`;
 export function parsePanel(value) {

@@ -4,15 +4,16 @@ Entity status is a working state, never a claim that historical text is valid
 memory. No separate mutable copy of title/body is maintained.
 """
 import copy
-import hashlib
 import json
 import math
 import re
 import uuid
-from datetime import date, datetime, timezone
+from datetime import date
 
 from fastapi import APIRouter, Body, HTTPException, Query
-from .core import Conflict, now
+from . import links, projects
+from .core import Conflict, _copy, now
+from .readcache import answer, fresh
 from .paths import owner_name
 
 router = APIRouter(prefix='/api/v2')
@@ -37,7 +38,6 @@ ENUMS = {'state': {'unknown', 'planned', 'active', 'paused', 'completed'},
 def setup(store):
     global STORE
     STORE = store
-    ensure_projects(store)
 
 
 def _fail(message):
@@ -65,16 +65,16 @@ def _day(value, key, optional=False):
 
 
 def flatten(note):
-    result = {k: copy.deepcopy(note.get(k)) for k in ('id', 'title', 'body', 'project', 'revision', 'entity_type', 'createdAt', 'updatedAt', 'archived')}
+    result = {k: note.get(k) for k in ('id', 'title', 'body', 'project', 'revision', 'entity_type', 'createdAt', 'updatedAt', 'archived')}
     result['archived'] = bool(result['archived'])
     result['createdAt'] = result['createdAt'] or note.get('date') or note.get('updatedAt')
-    result['properties'] = copy.deepcopy(note.get('properties', {}))
+    result['properties'] = _copy(note.get('properties', {}))
     result.update(result['properties'])
     return result
 
 
-def entities(store, kind=None, include_archived=False, notes=None):
-    return [flatten(n) for n in (notes if notes is not None else store.summary_notes()) if n.get('entity_type') in KINDS
+def entities(store, kind=None, include_archived=False):
+    return [flatten(n) for n in store.records() if n.get('entity_type') in KINDS
             and (kind is None or n['entity_type'] == kind) and (include_archived or not n.get('archived'))]
 
 
@@ -129,7 +129,7 @@ def validate_properties(store, kind, properties, creating=False):
                 _fail('filters: yalnız metin, boolean veya sayı değerleri kabul edilir.')
             result[key] = copy.deepcopy(value)
         elif key == 'origin':
-            if value not in ('manual', 'derived_project_registry'):
+            if value not in ('manual', 'conversations'):
                 _fail('origin: geçersiz kayıt kökeni.')
             result[key] = value
     if kind == 'journal' and creating and not result['day']:
@@ -165,8 +165,14 @@ def mutate(store, kind, payload, identifier=None):
         title = _text(payload.get('title', payload.get('name', (old or {}).get('title', ''))), 'title', 180, False).strip()
         if kind == 'project':
             duplicate = next((n for n in entities(store, 'project', True) if n['id'] != identifier and n['title'].casefold() == title.casefold()), None)
+            if duplicate and not old and duplicate.get('dismissed'):  # it was no project so far, and now the person says it is
+                return mutate(store, kind, {**payload, 'archived': False, 'expectedRevision': duplicate['revision']}, duplicate['id'])
             if duplicate:
                 raise HTTPException(409, 'Bu isimde bir proje zaten var; mevcut kaydı açın veya arşivden geri getirin.')
+            if old and old.get('properties', {}).get('dismissed') and payload.get('archived') is False:
+                projects.bring_back(old)
+                old = _get(store, kind, identifier)
+                expected = old['revision']
         body = _text(payload.get('body', (old or {}).get('body', '')), 'body', 100000)
         provided = copy.deepcopy(payload.get('properties', {}))
         if not isinstance(provided, dict):
@@ -180,8 +186,7 @@ def mutate(store, kind, payload, identifier=None):
         project = _text(payload.get('project', (old or {}).get('project', 'Kişisel')), 'project', 120, False)
         if kind == 'project':
             project = title
-            if old and title != old['title']:
-                props['aliases'] = list(dict.fromkeys([*props.get('aliases', []), old['title']]))
+            props = projects.by_person(old, title, props)
         elif kind == 'task' and props.get('project_id'):
             project = _get(store, 'project', props['project_id'])['title']
         timestamp = now()
@@ -199,90 +204,76 @@ def mutate(store, kind, payload, identifier=None):
         except Conflict as exc:
             raise HTTPException(409, str(exc))
         store.event('workspace_' + action, {'id': saved['id'], 'entity_type': kind, 'title': saved['title'], 'revision': saved['revision'], 'project': project})
+        if kind == 'project' and projects.leads_elsewhere(previous, saved):
+            links.settle(store)
         return flatten(saved)
-
-
-def ensure_projects(store):
-    """Materialize names already evidenced by notes, without inferred project state."""
-    with store.lock:
-        notes = store.summary_notes()
-        registered = {name for n in notes if n.get('entity_type') == 'project' for name in [n['title'], n['project'], *n.get('properties', {}).get('aliases', [])]}
-        excluded = {'', 'Genel', 'Genel tercihler', 'Kişisel', 'Tümü'}
-        names = sorted({n.get('project', '') for n in notes if not n.get('entity_type') and not n.get('excluded_curation')} - excluded - registered)
-        for name in names:
-            identifier = 'WS-PROJECT-' + hashlib.sha256(name.encode('utf-8')).hexdigest()[:16]
-            if store.db.execute('select 1 from notes where id=?', (identifier,)).fetchone():
-                continue
-            stamp = now()
-            store.put_note({'id': identifier, 'title': name, 'body': '', 'project': name, 'scope': name,
-                            'status': 'Taslak', 'kind': 'Proje', 'entity_type': 'project', 'createdAt': stamp,
-                            'properties': {**copy.deepcopy(DEFAULTS['project']), 'origin': 'derived_project_registry'},
-                            'source': 'GabiOS · mevcut kaynaklı kayıtların proje adı',
-                            'history': [{'text': 'Mevcut kayıt grubundan proje adı oluşturuldu. Amaç ve durum henüz kullanıcı tarafından belirtilmedi.', 'time': stamp}]}, actor='system')
 
 
 def thin_note(note):
     return {k: note.get(k) for k in ('id', 'title', 'body', 'project', 'kind', 'status', 'revision', 'updatedAt', 'date', 'relatedIds', 'tags', 'entity_type')}
 
 
-def workspace_events(store, limit=80):
-    rows = store.db.execute("select id,at,type,details from events where type like 'workspace_%' order by id desc limit ?", (limit,)).fetchall()
-    return [{**dict(row), 'details': json.loads(row['details'])} for row in rows]
+def event_row(row):
+    return {**dict(row), 'details': json.loads(row['details'])}
 
 
+# A Markdown edit reaches these answers through the memory worker, which looks at the files every two seconds.
 @router.get('/workspace')
-def workspace(include_archived: bool = False):
-    with STORE.lock:
-        STORE.import_vault()
-        ensure_projects(STORE)
-        notes = STORE.summary_notes()
-        result = {collection: entities(STORE, kind, include_archived, notes) for collection, kind in COLLECTIONS.items()}
-        result['events'] = workspace_events(STORE)
-        result['counts'] = {collection: len(items) for collection, items in result.items() if collection in COLLECTIONS}
-        result['counts']['completed_tasks'] = sum(t.get('status') == 'done' and not t.get('archived') for t in result['tasks'])
-        result['counts']['blocked_tasks'] = sum(t.get('status') == 'blocked' and not t.get('archived') for t in result['tasks'])
-        result['revision'] = STORE.revision
-        return result
+def workspace_answer(include_archived: bool = False):
+    return answer(STORE, ('workspace', include_archived), ('notes', 'workspace_events'), lambda: workspace(include_archived))
+
+
+def workspace(include_archived=False):
+    result = {collection: entities(STORE, kind, include_archived) for collection, kind in COLLECTIONS.items()}
+    result['counts'] = {collection: len(items) for collection, items in result.items()}
+    result['counts']['completed_tasks'] = sum(t.get('status') == 'done' and not t.get('archived') for t in result['tasks'])
+    result['counts']['blocked_tasks'] = sum(t.get('status') == 'blocked' and not t.get('archived') for t in result['tasks'])
+    result['events'] = [event_row(r) for r in STORE.reader().execute("select id,at,type,details from events where type like 'workspace_%' order by id desc limit 80")]
+    return result
 
 
 @router.get('/projects/{identifier}')
-def project_detail(identifier: str):
-    with STORE.lock:
-        STORE.import_vault()
-        project = _get(STORE, 'project', identifier)
-        names = list(dict.fromkeys([project['title'], project['project'], *project.get('properties', {}).get('aliases', [])]))
-        tasks = [t for t in entities(STORE, 'task') if t.get('project_id') == identifier]
-        notes = [thin_note(n) for n in STORE.summary_notes() if not n.get('entity_type') and n.get('project') in names and not n.get('archived') and not n.get('excluded_curation') and not n.get('superseded_by')]
-        placeholders = ','.join('?' for _ in names)
-        rows = STORE.db.execute(f'select hash,agent,session_id,title,created,project,turn_count,updated from conversations where project in ({placeholders}) order by updated desc,rowid desc limit 200', names).fetchall()
-        event_rows = STORE.db.execute(f"select id,at,type,details from events where type like 'workspace_%' and json_extract(details,'$.project') in ({placeholders}) order by id desc limit 100", names).fetchall()
-        events = [{**dict(r), 'details': json.loads(r['details'])} for r in event_rows]
-        event_count = STORE.db.execute(f"select count(*) from events where type like 'workspace_%' and json_extract(details,'$.project') in ({placeholders})", names).fetchone()[0]
-        return {'project': flatten(project), 'tasks': tasks, 'notes': notes, 'conversations': [dict(r) for r in rows], 'events': events, 'event_count': event_count}
+def project_answer(identifier: str):
+    return answer(STORE, ('project', identifier), ('notes', 'conversations', 'workspace_events', 'projects'), lambda: project_detail(identifier))
+
+
+def project_detail(identifier):
+    project = _get(STORE, 'project', identifier)
+    names = list(dict.fromkeys([project['title'], *project.get('properties', {}).get('aliases', [])]))  # what happened long ago is logged under the name of that time
+    tasks = [t for t in entities(STORE, 'task') if t.get('project_id') == identifier]
+    notes = [thin_note(n) for n in STORE.records(archived=False) if not n.get('entity_type') and n.get('project') == project['title'] and not n.get('archived')]
+    db = STORE.reader()
+    sessions = [r for r in STORE.sessions() if r['project'] == project['title']]
+    placeholders = ','.join('?' for _ in names)
+    mine = f"from events where type like 'workspace_%' and json_extract(details,'$.project') in ({placeholders})"
+    events = [event_row(r) for r in db.execute(f'select id,at,type,details {mine} order by id desc limit 100', names)]
+    return {'project': flatten(project), 'tasks': tasks, 'notes': notes, 'events': events,
+            'conversation_count': len(sessions), 'last_conversation': max(sessions, key=lambda r: r['last_at'], default=None),
+            'event_count': db.execute(f'select count(*) {mine}', names).fetchone()[0], 'folders': links.folders(STORE).get(project['title'], [])[:4]}
 
 
 @router.get('/activity-log')
 def activity_log(limit: int = Query(40, ge=1, le=200)):
-    with STORE.lock:
-        usage = [dict(r) for r in STORE.db.execute('select at,agent,query,project,budget,returned_tokens,note_ids from usage order by id desc limit ?', (limit,))]
-        for row in usage:
-            try:
-                row['note_ids'] = json.loads(row['note_ids'])
-            except (TypeError, ValueError):
-                pass
-        events = [dict(r) for r in STORE.db.execute('select id,at,type,details from events order by id desc limit ?', (limit,))]
-        for row in events:
-            row['details'] = json.loads(row['details'])
-        return {'usage': usage, 'events': events, 'date_meaning': 'observed_tool_activity', 'personal_connections': []}
+    db = STORE.reader()
+    usage = [dict(r) for r in db.execute('select at,agent,query,project,budget,returned_tokens,note_ids from usage order by id desc limit ?', (limit,))]
+    for row in usage:
+        try:
+            row['note_ids'] = json.loads(row['note_ids'])
+        except (TypeError, ValueError):
+            pass
+    events = [event_row(r) for r in db.execute('select id,at,type,details from events order by id desc limit ?', (limit,))]
+    return {'usage': usage, 'events': events, 'date_meaning': 'observed_tool_activity', 'personal_connections': []}
 
 
 @router.get('/archive')
+def archive_answer():
+    return answer(STORE, 'archived-entities', ('notes',), archive)
+
+
 def archive():
-    with STORE.lock:
-        STORE.import_vault()
-        items = [item for item in entities(STORE, include_archived=True) if item.get('archived')]
-        items.sort(key=lambda item: item.get('updatedAt') or '', reverse=True)
-        return {'items': items, 'total': len(items)}
+    items = [item for item in entities(STORE, include_archived=True) if item.get('archived')]
+    items.sort(key=lambda item: item.get('updatedAt') or '', reverse=True)
+    return {'items': items, 'total': len(items)}
 
 
 @router.get('/conversation-captures')
@@ -298,15 +289,15 @@ def _collection(collection):
 
 
 @router.get('/{collection}')
-def list_entities(collection: str, include_archived: bool = False):
+def list_answer(collection: str, include_archived: bool = False):
     kind = _collection(collection)
-    with STORE.lock:
-        STORE.import_vault()
-        if kind == 'project':
-            ensure_projects(STORE)
-        items = entities(STORE, kind, include_archived)
-        items.sort(key=lambda n: n.get('updatedAt') or '', reverse=True)
-        return {'items': items, 'total': len(items)}
+    return answer(STORE, ('entities', kind, include_archived), ('notes',), lambda: list_entities(kind, include_archived))
+
+
+def list_entities(kind, include_archived=False):
+    items = entities(STORE, kind, include_archived)
+    items.sort(key=lambda n: n.get('updatedAt') or '', reverse=True)
+    return {'items': items, 'total': len(items)}
 
 
 @router.post('/{collection}', status_code=201)
@@ -316,9 +307,10 @@ def create_entity(collection: str, payload: dict = Body(...)):
 
 @router.get('/{collection}/{identifier}')
 def get_entity(collection: str, identifier: str):
+    kind = _collection(collection)
     with STORE.lock:
-        STORE.import_vault()
-        return flatten(_get(STORE, _collection(collection), identifier))
+        STORE.import_vault()  # an edit made in Obsidian a moment ago is part of the answer
+        return fresh(STORE, ('notes',), lambda: flatten(_get(STORE, kind, identifier)))
 
 
 @router.patch('/{collection}/{identifier}')

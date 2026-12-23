@@ -1,7 +1,8 @@
 """Observable agent handoffs. Traces prove a response was returned, not model compliance."""
 import inspect,json,math,re
-from fastapi import APIRouter,HTTPException,Request,Body
+from fastapi import APIRouter,HTTPException,Body
 from .core import compact,now
+from .readcache import answer
 
 router=APIRouter(prefix='/api/v2')
 STORE=None
@@ -15,7 +16,7 @@ def setup(store,propose_callback=None):
    agent text,session_id text,project text,state text,opened_at text,closed_at text,last_seen text,
    open_count integer default 0,close_count integer default 0,budget integer,returned_tokens integer,
    note_ids text,working_ids text,proposals_requested integer default 0,proposals_saved integer default 0,
-   proposals_rejected integer default 0,primary key(agent,session_id))''');store.db.commit()
+   proposals_rejected integer default 0,primary key(agent,session_id))''');store.db.commit();store.watch('agent_sessions')
 
 def identifier(data,key,maximum=200):
  value=data.get(key)
@@ -32,7 +33,7 @@ def cost(value):return math.ceil(len(compact(value))/2)
 
 @router.post('/agent-sessions/open')
 def session_open(data:dict=Body(...)):
- data=dict(data);agent=identifier(data,'agent',120);sid=identifier(data,'session_id');project=identifier(data,'project',120)
+ data=dict(data);agent=identifier(data,'agent',120);sid=identifier(data,'session_id');project=STORE.project_called(identifier(data,'project',120))
  if not isinstance(data.get('query',''),str):raise HTTPException(422,'query metin olmalı')
  raw_budget=data.get('budget',1800)
  if isinstance(raw_budget,bool) or not isinstance(raw_budget,int):raise HTTPException(422,'budget tamsayı olmalı')
@@ -46,6 +47,7 @@ def session_open(data:dict=Body(...)):
    if context['notes']:context['notes'].pop()
    elif context.get('working_context'):context['working_context'].pop()
    elif len(context.get('query',''))>80:context['query']=context['query'][:80]
+   elif context['general_rules']:context['general_rules'].pop()
    else:break
    context['estimated_tokens']=cost(context)
   response['estimated_tokens']=cost(response)+3
@@ -104,18 +106,21 @@ def canonical_agent(name):
  low=str(name or '').strip().lower()
  if low in AGENT_NAMES:return AGENT_NAMES[low]
  # Subagents report as "Codex /root" or "Codex calendar audit"; they belong to their parent agent.
- for prefix,canonical in (('codex','Codex'),('claude','Claude'),('hermes','Hermes'),('antigravity','Antigravity'),('gemini','Gemini'),('ollama','Ollama')):
+ for prefix,canonical in (('codex','Codex'),('/root','Codex'),('claude','Claude'),('hermes','Hermes'),('antigravity','Antigravity'),('gemini','Gemini'),('ollama','Ollama')):
   if low.startswith(prefix):return canonical
  if low in ('cli','memory_cli','unknown',''):return 'Komut satırı'
  return name
 
 @router.get('/agent-activity')
+def agent_activity_answer():return answer(STORE,'agent-activity',('conversations','usage','events','agent_sessions'),agent_activity)
+
 def agent_activity():
  merged=_agent_activity()
  # Clients report themselves under different names ("Claude Code", "claude"); one agent, one card.
  agents={}
  for row in merged['agents']:
   name=canonical_agent(row['agent'])
+  name=next((known for known in agents if known.lower()==name.lower()),name) # "Helper" and "helper" are one agent
   if name not in agents:agents[name]={**row,'agent':name,'aliases':[]};item=agents[name]
   else:
    item=agents[name]
@@ -128,17 +133,14 @@ def agent_activity():
  return merged
 
 def _agent_activity():
- with STORE.lock:
-  sources={r['agent']:r['count'] for r in STORE.db.execute('select agent,count(distinct session_id) count from conversations group by agent')}
-  usage={r['agent']:dict(r) for r in STORE.db.execute('select agent,count(*) context_reads,max(at) last_context_read from usage group by agent')}
-  writes={}
-  for row in STORE.db.execute("select at,details from events where type='note_updated'"):
-   event=json.loads(row['details']);agent=event.get('actor','unknown');item=writes.setdefault(agent,{'memory_writes':0,'last_memory_write':None});item['memory_writes']+=1;item['last_memory_write']=row['at']
-  sessions=[session_value(r) for r in STORE.db.execute('select * from agent_sessions order by last_seen desc limit 100')]
-  groups={}
-  for row in STORE.db.execute('select agent,count(*) total_sessions,sum(state="open") open_sessions,max(last_seen) last_session_seen from agent_sessions group by agent'):groups[row['agent']]=dict(row)
-  agents=[]
-  for agent in sorted(set(sources)|set(usage)|set(writes)|set(groups)):
-   agents.append({'agent':agent,'source_conversations':sources.get(agent,0),'context_reads':usage.get(agent,{}).get('context_reads',0),'last_context_read':usage.get(agent,{}).get('last_context_read'),**writes.get(agent,{'memory_writes':0,'last_memory_write':None}),**{k:v for k,v in groups.get(agent,{'total_sessions':0,'open_sessions':0,'last_session_seen':None}).items() if k!='agent'}})
-  recent_context=[{**dict(r),'note_ids':json.loads(r['note_ids'] or '[]')} for r in STORE.db.execute('select at,agent,project,budget,returned_tokens,note_ids from usage order by id desc limit 30')]
+ db=STORE.reader();sources={};writes={}
+ for r in STORE.sessions():sources[r['agent']]=sources.get(r['agent'],0)+1
+ usage={r['agent']:dict(r) for r in db.execute('select agent,count(*) context_reads,max(at) last_context_read from usage group by agent')}
+ for row in db.execute("select json_extract(details,'$.actor') actor,count(*) n,max(at) last from events where type='note_updated' group by 1"):writes[row['actor'] or 'unknown']={'memory_writes':row['n'],'last_memory_write':row['last']}
+ sessions=[session_value(r) for r in db.execute('select * from agent_sessions order by last_seen desc limit 100')]
+ groups={r['agent']:dict(r) for r in db.execute("select agent,count(*) total_sessions,sum(state='open') open_sessions,max(last_seen) last_session_seen from agent_sessions group by agent")}
+ agents=[]
+ for agent in sorted(set(sources)|set(usage)|set(writes)|set(groups)):
+  agents.append({'agent':agent,'source_conversations':sources.get(agent,0),'context_reads':usage.get(agent,{}).get('context_reads',0),'last_context_read':usage.get(agent,{}).get('last_context_read'),**writes.get(agent,{'memory_writes':0,'last_memory_write':None}),**{k:v for k,v in groups.get(agent,{'total_sessions':0,'open_sessions':0,'last_session_seen':None}).items() if k!='agent'}})
+ recent_context=[{**dict(r),'note_ids':json.loads(r['note_ids'] or '[]')} for r in db.execute('select at,agent,project,budget,returned_tokens,note_ids from usage order by id desc limit 30')]
  return {'agents':agents,'sessions':sessions,'recent_context':recent_context,'trace_rule':'Kaynak toplama, bağlam döndürme, kayıt yazma ve oturum protokolü ayrı işlemlerdir. Bir modelin bağlamı gerçekten uyguladığı iddia edilmez.'}

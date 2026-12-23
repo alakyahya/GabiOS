@@ -1,16 +1,18 @@
 import React, { useState } from 'react';
-import { Check, Pencil, Pin, PinOff, Archive, Undo2, Link2, History, Quote, ExternalLink, Trash2, Wand2, Plus, RotateCcw } from 'lucide-react';
+import { Check, Pencil, Pin, PinOff, Archive, Undo2, Link2, History, Quote, ExternalLink, Trash2, ListFilter, Plus, RotateCcw } from 'lucide-react';
 import { patch, post, del } from '../../lib/api.js';
-import { useQuery, invalidate } from '../../lib/store.js';
-import { Link, setParams } from '../../lib/router.js';
+import { useQuery } from '../../lib/store.js';
+import { at } from '../../lib/data.js';
+import { Link } from '../../lib/router.js';
 import { kindLabel, KIND_OPTIONS, RELATION_TYPES, LIFECYCLE, VALIDITY } from '../../lib/labels.js';
-import { fullDate, relative, shortId, num } from '../../lib/format.js';
+import { fullDate, num, relative, shortId, unescaped } from '../../lib/format.js';
 import {
   Button, StatusBadge, KindBadge, Agent, Badge, Prose, Skeleton, ErrorNotice, Tabs, Field, Notice, Empty, When, useToast, useDebounced, ConfirmButton,
 } from '../../ui/index.jsx';
+import { opens } from '../../shell/ui-state.js';
 
 export function RecordPanel({ id }) {
-  const { data: record, error, loading, reload } = useQuery(`v3/records/${id}`, `/api/v3/records/${encodeURIComponent(id)}`);
+  const { data: record, error, loading, reload } = useQuery(at.record(id));
   const [tab, setTab] = useState('content');
   const [editing, setEditing] = useState(false);
   if (loading) return <Skeleton rows={5} />;
@@ -46,10 +48,10 @@ function RecordHeader({ record }) {
         <StatusBadge status={record.status} />
         {record.lifecycle !== 'current' && <Badge tone="outline">{LIFECYCLE[record.lifecycle]}</Badge>}
         {record.validity && record.validity !== 'current' && <Badge tone="warn">{VALIDITY[record.validity]}</Badge>}
-        {record.reviewed_by === 'auto_triage' && <Badge tone="stamp"><Wand2 size={11} /> Otomatik onay</Badge>}
+        {record.reviewed_by === 'auto_triage' && <Badge>Otomatik onay</Badge>}
         {record.pinned && <Badge tone="stamp"><Pin size={11} /> Sabit</Badge>}
       </div>
-      <h2 style={{ fontSize: 'var(--t-xl)', fontWeight: 700, letterSpacing: '-.02em' }}>{record.title}</h2>
+      <h2 style={{ fontSize: 'var(--t-xl)', fontWeight: 700, letterSpacing: '-.02em' }}>{unescaped(record.title)}</h2>
       <div style={{ display: 'flex', gap: 12, flexWrap: 'wrap', alignItems: 'center', fontSize: 'var(--t-xs)' }} className="muted">
         <span>{record.project}</span>
         <span className="rid" title={record.id}>{shortId(record.id)} · rev. {record.revision}</span>
@@ -64,7 +66,6 @@ function useRecordMutation(record) {
   return async (patchBody, message) => {
     try {
       await patch(`/api/notes/${encodeURIComponent(record.id)}`, { ...patchBody, expectedRevision: record.revision });
-      invalidate('');
       if (message) toast(message);
     } catch (error) {
       toast(error.message, { tone: 'error' });
@@ -79,14 +80,13 @@ function RecordActions({ record, onEdit }) {
   async function undoTriage() {
     try {
       await post(`/api/v3/records/${encodeURIComponent(record.id)}/triage-undo`, { expectedRevision: record.revision });
-      invalidate('');
       toast('Gelen kutusuna geri alındı');
     } catch (error) { toast(error.message, { tone: 'error' }); }
   }
   return (
     <div style={{ display: 'grid', gap: 12 }}>
       {triage && !triage.undone_at && (
-        <Notice tone="info" icon={Wand2}>
+        <Notice tone="info" icon={ListFilter}>
           <strong>{triage.verdict === 'approve' ? 'GabiOS bunu kendisi onayladı.' : triage.verdict === 'dismiss' ? 'GabiOS bunu hafızaya almadı.' : triage.verdict === 'merged' ? 'Tekrar eden bir kayıttı; birleştirildi.' : 'GabiOS bunu senin kararına bıraktı.'}</strong>{' '}
           {triage.reason}{' '}
           {triage.verdict !== 'review' && <button type="button" className="btn btn-sm btn-quiet" onClick={undoTriage} style={{ marginLeft: 4 }}><Undo2 size={13} /> Geri al</button>}
@@ -108,14 +108,14 @@ function RecordActions({ record, onEdit }) {
 function RecordContent({ record }) {
   return (
     <div style={{ display: 'grid', gap: 18 }}>
-      <Prose text={record.body} />
+      <Prose text={unescaped(record.body)} />
       <dl className="meta-grid">
         <dt>Kaynak</dt><dd>{record.source || '—'}</dd>
         {record.why && <><dt>Neden önemli</dt><dd>{record.why}</dd></>}
         {record.tags?.length > 0 && <><dt>Etiketler</dt><dd>{record.tags.join(', ')}</dd></>}
         <dt>Oluşturuldu</dt><dd>{fullDate(record.createdAt || record.date) || '—'}</dd>
         {(record.valid_from || record.valid_until) && <><dt>Geçerlilik</dt><dd>{record.valid_from ? fullDate(record.valid_from) : 'Başlangıçsız'} → {record.valid_until ? fullDate(record.valid_until) : 'süresiz'}</dd></>}
-        {record.superseded_by && <><dt>Yerine geçen</dt><dd><button type="button" className="link" onClick={() => openRecord(record.superseded_by)}>{shortId(record.superseded_by)}</button></dd></>}
+        {record.superseded_by && <><dt>Yerine geçen</dt><dd><button type="button" className="link" {...opens('record', record.superseded_by)}>{shortId(record.superseded_by)}</button></dd></>}
       </dl>
       {record.history?.length > 0 && (
         <div style={{ display: 'grid', gap: 8 }}>
@@ -128,8 +128,6 @@ function RecordContent({ record }) {
     </div>
   );
 }
-
-const openRecord = (id) => setParams({ panel: `record:${id}` });
 
 function Evidence({ record }) {
   if (!record.sources?.length) return <Empty icon={Quote} title="Kaynak yok">Bu kayıt GabiOS içinde elle yazıldı; bağlı bir konuşma alıntısı yok.</Empty>;
@@ -158,11 +156,10 @@ function Links({ record }) {
   const [query, setQuery] = useState('');
   const [type, setType] = useState('related_to');
   const q = useDebounced(query, 250);
-  const { data: found } = useQuery(q.length > 1 ? `v3/records?q=${q}&limit=8&link` : null, '/api/v3/records', { query: { q, limit: 8 } });
+  const { data: found } = useQuery(q.length > 1 ? at.records({ q, limit: 8 }) : null);
   async function link(target) {
     try {
       await post('/api/v2/relationships', { fromId: record.id, toId: target.id, type });
-      invalidate('');
       setAdding(false);
       setQuery('');
       toast('Bağlantı eklendi');
@@ -171,7 +168,6 @@ function Links({ record }) {
   async function unlink(rel) {
     try {
       await del(`/api/v2/relationships/${rel.id}`);
-      invalidate('');
       toast('Bağlantı kaldırıldı');
     } catch (error) { toast(error.message, { tone: 'error' }); }
   }
@@ -185,7 +181,7 @@ function Links({ record }) {
             const outgoing = rel.from_id === record.id;
             return (
               <div key={rel.id} className="item" style={{ gridTemplateColumns: 'minmax(0,1fr) auto' }}>
-                <button type="button" className="item-main" style={{ textAlign: 'left' }} onClick={() => openRecord(other)}>
+                <button type="button" className="item-main" style={{ textAlign: 'left' }} {...opens('record', other)}>
                   <span className="item-sub">{outgoing ? RELATION_TYPES[rel.type] : `${RELATION_TYPES[rel.type]} (gelen)`}</span>
                   <span className="item-title">{linked[other]?.title || other}</span>
                 </button>
@@ -222,13 +218,12 @@ function Links({ record }) {
 
 function Versions({ record }) {
   const toast = useToast();
-  const { data, loading, error } = useQuery(`v2/memory/${record.id}/revisions@${record.revision}`, `/api/v2/memory/${encodeURIComponent(record.id)}/revisions`);
+  const { data, loading, error } = useQuery(at.revisions(record.id));
   const [open, setOpen] = useState(null);
-  const { data: diff } = useQuery(open ? `v2/memory/${record.id}/revisions/${open}@${record.revision}` : null, `/api/v2/memory/${encodeURIComponent(record.id)}/revisions/${open}`);
+  const { data: diff } = useQuery(open ? at.revision(record.id, open) : null, { keepPrevious: false });
   async function restore(revision) {
     try {
       await post(`/api/v2/memory/${encodeURIComponent(record.id)}/restore`, { revision, expectedRevision: record.revision });
-      invalidate('');
       toast(`${revision}. sürüm geri yüklendi (yeni sürüm olarak)`);
       setOpen(null);
     } catch (e) { toast(e.message, { tone: 'error' }); }
@@ -282,7 +277,6 @@ function RecordEditor({ record, onDone }) {
         title: form.title, body: form.body, kind: form.kind, project: form.project,
         tags: form.tags.split(',').map((t) => t.trim()).filter(Boolean), expectedRevision: record.revision,
       });
-      invalidate('');
       toast('Kaydedildi; Obsidian dosyası da güncellendi');
       onDone();
     } catch (err) { setError(err); } finally { setBusy(false); }

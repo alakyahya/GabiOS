@@ -4,11 +4,12 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 
 const analyze = process.argv.includes('--analyze');
+const target = ['chrome111', 'edge111', 'firefox115', 'safari16.4'];
 await fs.rm('dist', { recursive: true, force: true });
 await fs.mkdir('dist/assets/fonts', { recursive: true });
 
 const result = await esbuild.build({
-  entryPoints: { app: 'src/main.jsx' },
+  entryPoints: { app: 'src/main.jsx', film: 'src/film/main.js' },
   bundle: true,
   splitting: true,
   format: 'esm',
@@ -17,7 +18,7 @@ const result = await esbuild.build({
   chunkNames: 'chunk-[hash]',
   assetNames: '[name]-[hash]',
   minify: true,
-  target: ['chrome110', 'edge110', 'firefox115', 'safari16'],
+  target,
   external: ['/assets/*'],
   jsx: 'automatic',
   define: { 'process.env.NODE_ENV': '"production"' },
@@ -34,23 +35,28 @@ for (const [dir, files] of fonts) {
   for (const file of files) await fs.copyFile(path.join('node_modules', dir, file), path.join('dist/assets/fonts', file));
 }
 
+// Written into the page itself: it asks for the first answers while everything else is still loading.
+const first = await esbuild.build({ entryPoints: ['src/first.js'], bundle: true, write: false, format: 'iife', minify: true, target, legalComments: 'none' });
+
 const outputs = Object.keys(result.metafile.outputs);
-const js = path.basename(outputs.find((f) => /app-.*\.js$/.test(f)));
+const app = outputs.find((f) => /app-.*\.js$/.test(f));
+const js = path.basename(app);
 const css = path.basename(outputs.find((f) => /app-.*\.css$/.test(f)));
+const chunks = result.metafile.outputs[app].imports.filter((i) => i.kind === 'import-statement' && !i.external).map((i) => path.basename(i.path));
 const html = `<!doctype html>
 <html lang="tr">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="color-scheme" content="light dark">
-<meta name="theme-color" content="#f3f4f1" media="(prefers-color-scheme: light)">
-<meta name="theme-color" content="#111215" media="(prefers-color-scheme: dark)">
+<meta name="theme-color" content="#dd4b39">
 <title>GabiOS</title>
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect x='3' y='3' width='26' height='26' rx='4' fill='none' stroke='%235a3fd9' stroke-width='3'/%3E%3Ctext x='16' y='22' text-anchor='middle' font-family='Arial' font-weight='800' font-size='15' fill='%235a3fd9'%3EG%3C/text%3E%3C/svg%3E">
+<script>${first.outputFiles[0].text.trim()}</script>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' fill='%23e8705a'/%3E%3Crect width='32' height='6' fill='%23281310'/%3E%3C/svg%3E">
 <link rel="preload" href="/assets/fonts/schibsted-grotesk-latin-wght-normal.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="preload" href="/assets/fonts/schibsted-grotesk-latin-ext-wght-normal.woff2" as="font" type="font/woff2" crossorigin>
+${[js, ...chunks].map((file) => `<link rel="modulepreload" href="/assets/${file}">`).join('\n')}
 <link rel="stylesheet" href="/assets/${css}">
-<script>try{var p=JSON.parse(localStorage.getItem('gabios.prefs')||'{}');if(p.theme&&p.theme!=='system')document.documentElement.setAttribute('data-theme',p.theme);if(p.density)document.documentElement.setAttribute('data-density',p.density)}catch(e){}</script>
 </head>
 <body>
 <div id="root"></div>
@@ -60,6 +66,8 @@ const html = `<!doctype html>
 </html>
 `;
 await fs.writeFile('dist/index.html', html);
+// The page backend/art_film.py opens in a hidden browser to turn drawings into films.
+await fs.writeFile('dist/film.html', `<!doctype html><html lang="tr"><head><meta charset="utf-8"><title>GabiOS film</title></head><body><script type="module" src="/assets/${path.basename(outputs.find((f) => /film-.*\.js$/.test(f)))}"></script></body></html>`);
 
 let total = 0;
 for (const [file, info] of Object.entries(result.metafile.outputs)) {

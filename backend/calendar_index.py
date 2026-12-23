@@ -1,32 +1,28 @@
-"""Incremental calendar of visible messages, with durable source coverage.
+"""Calendar of visible messages: which session wrote how much on which day, and the messages of a day in order.
 
-Dates always come from message timestamps. Undated messages stay in the source
-archive. Schema migrations rebuild only this derived index, never originals.
+Dates always come from message timestamps; undated messages stay in the conversations. The calendar is derived from
+the conversations alone, so a change of its form simply builds it again.
 """
-import hashlib
-import json
 import math
 import re
 import sqlite3
 import threading
-from collections import defaultdict
+import time
 from contextlib import closing
-from datetime import datetime, timezone
-from decimal import Decimal, InvalidOperation
-from pathlib import Path
-from zoneinfo import ZoneInfo
+from datetime import datetime, timedelta, timezone
 
 from fastapi import APIRouter, HTTPException
 
+from .core import ISTANBUL as TZ, unpack
+from .readcache import answer, breathe, remember
+from .sources import BRIEF, said
+
 router = APIRouter()
-DB = None
-STATE = {
-    'running': False, 'done': 0, 'total': 0, 'unknown_dates': 0,
-    'dated_source_turns': 0, 'source_turns': 0, 'timeline_events': 0, 'errors': 0,
-    'counter_semantics': 'One current snapshot per session; timeline_events counts exact distinct events.',
-}
-TZ = ZoneInfo('Europe/Istanbul')
-INDEX_VERSION = 4
+STORE = None
+NAME = 'calendar.sqlite'
+INDEX_VERSION = 6
+EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+STATE = {'running': False, 'done': 0, 'total': 0}
 
 
 def instant(value):
@@ -45,179 +41,187 @@ def instant(value):
             return None
 
 
-def precise_time(value, date):
-    """Preserve sub-microsecond identity even when display dates round it."""
-    raw = str(value)
-    try:
-        number = Decimal(raw)
-        if number.is_finite():
-            epoch = number / 1000 if abs(number) > Decimal('1e11') else number
-            return format(epoch.normalize(), 'f')
-    except InvalidOperation:
-        pass
-    standard = re.fullmatch(
-        r'\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:[.,](\d+))?(?:Z|[+-]\d{2}:\d{2})?', raw)
-    if standard:
-        whole = date.astimezone(timezone.utc).replace(microsecond=0) - datetime(1970, 1, 1, tzinfo=timezone.utc)
-        epoch = Decimal(whole.days * 86400 + whole.seconds)
-        fraction = standard.group(1)
-        if fraction:
-            epoch += Decimal('0.' + fraction)
-        return format(epoch.normalize(), 'f')
-    # Other ISO forms accepted by datetime keep their exact original spelling.
-    return date.astimezone(timezone.utc).isoformat() + '|' + raw
+def moment(at):
+    """The stored time (microseconds since 1970) as ISO text."""
+    return (EPOCH + timedelta(microseconds=at)).isoformat()
+
+
+def connect(path):
+    db = sqlite3.connect(path, timeout=30)
+    db.row_factory = sqlite3.Row
+    db.execute('PRAGMA synchronous=NORMAL')  # derived data: a power cut costs at most a rebuild
+    return db
 
 
 def prepare_index(path):
-    """Derived index only. A schema change rebuilds it from the conversation store."""
-    with closing(sqlite3.connect(path, timeout=30)) as db:
+    with closing(connect(path)) as db:
         db.executescript('PRAGMA journal_mode=WAL;PRAGMA journal_size_limit=67108864;'
                          'CREATE TABLE IF NOT EXISTS calendar_meta(key TEXT PRIMARY KEY,value TEXT);')
         stored = db.execute("SELECT value FROM calendar_meta WHERE key='version'").fetchone()
         if not stored or int(stored[0]) != INDEX_VERSION:
-            # Version 2 kept one source row per retained snapshot and turn; it is rebuilt.
-            for table in ('message_sources', 'messages', 'indexed'):
-                db.execute(f'DROP TABLE IF EXISTS {table}')
+            for (table,) in db.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT IN ('calendar_meta') AND name NOT LIKE 'sqlite_%'").fetchall():
+                db.execute(f'DROP TABLE "{table}"')
             db.execute("INSERT OR REPLACE INTO calendar_meta VALUES('version',?)", (str(INDEX_VERSION),))
             db.commit()
             db.execute('VACUUM')
+        # A session's agent, name and title are kept once; its days carry the totals every calendar view adds up.
         db.executescript('''
-            CREATE TABLE IF NOT EXISTS indexed(
-                agent TEXT,session_id TEXT,hash TEXT,source_turns INTEGER NOT NULL DEFAULT 0,
-                dated_turns INTEGER NOT NULL DEFAULT 0,unknown_dates INTEGER NOT NULL DEFAULT 0,
-                error TEXT NOT NULL DEFAULT '',PRIMARY KEY(agent,session_id)) WITHOUT ROWID;
+            CREATE TABLE IF NOT EXISTS sessions(
+                id INTEGER PRIMARY KEY,agent TEXT NOT NULL,session_id TEXT NOT NULL,hash TEXT NOT NULL,
+                source_turns INTEGER NOT NULL DEFAULT 0,unknown_dates INTEGER NOT NULL DEFAULT 0,
+                error TEXT NOT NULL DEFAULT '',UNIQUE(agent,session_id));
             CREATE TABLE IF NOT EXISTS messages(
-                id TEXT PRIMARY KEY,day TEXT,at TEXT,agent TEXT,session_id TEXT,
-                hash TEXT,turn_idx INTEGER,role TEXT,preview TEXT,title TEXT,origin TEXT NOT NULL DEFAULT '') WITHOUT ROWID;
-            CREATE INDEX IF NOT EXISTS days ON messages(day,at);
-            CREATE INDEX IF NOT EXISTS message_session ON messages(agent,session_id);
-            CREATE INDEX IF NOT EXISTS day_sessions ON messages(day,agent,session_id);
+                day TEXT NOT NULL,at INTEGER NOT NULL,session INTEGER NOT NULL,turn INTEGER NOT NULL,
+                role TEXT NOT NULL,origin TEXT NOT NULL DEFAULT '',preview TEXT NOT NULL,
+                PRIMARY KEY(day,at,session,turn)) WITHOUT ROWID;
+            CREATE INDEX IF NOT EXISTS session_messages ON messages(session,turn);
+            CREATE TABLE IF NOT EXISTS day_sessions(
+                day TEXT NOT NULL,session INTEGER NOT NULL,messages INTEGER NOT NULL,
+                first_at INTEGER NOT NULL,last_at INTEGER NOT NULL,first_turn INTEGER NOT NULL,
+                PRIMARY KEY(day,session)) WITHOUT ROWID;
+            CREATE INDEX IF NOT EXISTS session_days ON day_sessions(session);
         ''')
         db.commit()
 
 
-def coverage(db):
-    row = db.execute('''
-        SELECT COUNT(*) sessions, COALESCE(SUM(source_turns),0),
-               COALESCE(SUM(dated_turns),0), COALESCE(SUM(unknown_dates),0),
-               COALESCE(SUM(CASE WHEN error<>'' THEN 1 ELSE 0 END),0)
-        FROM indexed
-    ''').fetchone()
-    return {
-        'snapshots': row[0], 'source_turns': row[1], 'dated_source_turns': row[2],
-        'unknown_dates': row[3], 'errors': row[4],
-        'timeline_events': db.execute('SELECT COUNT(*) FROM messages').fetchone()[0],
-    }
+def dated(turns):
+    """(turn -> row of `messages` without its session, number of undated turns)"""
+    rows, unknown = {}, 0
+    if not isinstance(turns, list):
+        raise ValueError('Visible message snapshot is not a list')
+    for i, turn in enumerate(turns):
+        if not isinstance(turn, dict) or turn.get('role') not in ('user', 'assistant'):
+            raise ValueError(f'Invalid visible message at turn {i}')
+        date = instant(turn.get('time'))
+        if date is None:
+            unknown += 1
+            continue
+        text = str(turn.get('text') or '')
+        rows[i] = (date.astimezone(TZ).date().isoformat(), (date - EPOCH) // timedelta(microseconds=1), turn['role'],
+                   (turn.get('source_origin') or {}).get('kind', ''), (said(text) if turn['role'] == 'user' else text)[:450])
+    return rows, unknown
 
 
-def update_index(base, path, state=None):
-    """Reindex only sessions whose current snapshot hash changed."""
+def write_session(out, session, rows):
+    """A growing session changes only its last messages, so only what differs is written."""
+    old = {r[0]: tuple(r)[1:] for r in out.execute('SELECT turn,day,at,role,origin,preview FROM messages WHERE session=?', (session,))}
+    out.executemany('DELETE FROM messages WHERE session=? AND turn=?', [(session, turn) for turn in old if rows.get(turn) != old[turn]])
+    out.executemany('INSERT INTO messages(session,turn,day,at,role,origin,preview) VALUES(?,?,?,?,?,?,?)',
+                    [(session, turn, *row) for turn, row in rows.items() if old.get(turn) != row])
+    days = {}
+    for turn, (day, at, *_) in rows.items():
+        entry = days.setdefault(day, [0, at, at, turn])
+        entry[0] += 1
+        if at < entry[1]:
+            entry[1], entry[3] = at, turn
+        entry[2] = max(entry[2], at)
+    out.execute('DELETE FROM day_sessions WHERE session=?', (session,))
+    out.executemany('INSERT INTO day_sessions VALUES(?,?,?,?,?,?)', [(day, session, *entry) for day, entry in days.items()])
+
+
+def update_index(store, path, state=None):
+    """Read the sessions whose snapshot changed since the last pass. True when the calendar moved."""
     state = STATE if state is None else state
     state.update(running=True, done=0)
+    moved = 0
     try:
-        with closing(sqlite3.connect(path, timeout=30)) as out, closing(sqlite3.connect(
-            (Path(base) / 'gabios.sqlite').resolve().as_uri() + '?mode=ro', uri=True, timeout=30
-        )) as source:
-            out.execute('PRAGMA busy_timeout=30000')
-            source.row_factory = sqlite3.Row
-            state.update(coverage(out))
-            known = {(r[0], r[1]): r[2] for r in out.execute("SELECT agent,session_id,hash FROM indexed WHERE error=''")}
-            # Only identifiers are read for the change check; bodies are fetched per changed session.
-            current = source.execute('SELECT hash,agent,session_id,title FROM conversations').fetchall()
-            state['total'] = len(current)
-            live = set()
-            for row in current:
+        with closing(connect(path)) as out:
+            known = {(r['agent'], r['session_id']): r for r in out.execute('SELECT * FROM sessions')}
+            current = store.sessions()
+            changed = [r for r in current if (k := known.get((r['agent'], r['session_id']))) is None or k['hash'] != r['hash'] or k['error']]
+            state['total'] = len(changed)
+            for row in changed:
                 key = (row['agent'], row['session_id'])
-                live.add(key)
-                if known.get(key) == row['hash']:
-                    state['done'] += 1
-                    continue
-                source_turns = dated = unknown = 0
-                try:
-                    body = source.execute('SELECT messages FROM conversations WHERE hash=?', (row['hash'],)).fetchone()
-                    turns = json.loads(body[0]) if body else []
-                    if not isinstance(turns, list):
-                        raise ValueError('Visible message snapshot is not a list')
-                    occurrences = defaultdict(int)
-                    out.execute('SAVEPOINT snapshot')
-                    out.execute('DELETE FROM messages WHERE agent=? AND session_id=?', key)
-                    for i, turn in enumerate(turns):
-                        if not isinstance(turn, dict) or turn.get('role') not in ('user', 'assistant'):
-                            raise ValueError(f'Invalid visible message at turn {i}')
-                        source_turns += 1
-                        date = instant(turn.get('time'))
-                        if date is None:
-                            unknown += 1
-                            continue
-                        dated += 1
-                        text = str(turn.get('text') or '')
-                        content = [row['agent'], row['session_id'], turn['role'], text,
-                                   turn.get('exact_signature', ''), turn.get('attachments') or [], precise_time(turn.get('time'), date)]
-                        signature = json.dumps(content, ensure_ascii=False, separators=(',', ':'), sort_keys=True)
-                        # Identical repeated turns within a session remain separate events.
-                        occurrence = occurrences[signature]
-                        occurrences[signature] += 1
-                        identity = hashlib.sha256(json.dumps([content, occurrence], ensure_ascii=False, separators=(',', ':'), sort_keys=True).encode()).hexdigest()[:32]
-                        out.execute('''INSERT OR REPLACE INTO messages
-                            (id,day,at,agent,session_id,hash,turn_idx,role,preview,title,origin)
-                            VALUES(?,?,?,?,?,?,?,?,?,?,?)''',
-                            (identity, date.astimezone(TZ).date().isoformat(), date.astimezone(timezone.utc).isoformat(),
-                             row['agent'], row['session_id'], row['hash'], i, turn['role'], text[:450], row['title'],
-                             (turn.get('source_origin') or {}).get('kind', '')))
-                    out.execute('''INSERT OR REPLACE INTO indexed
-                        (agent,session_id,hash,source_turns,dated_turns,unknown_dates,error) VALUES(?,?,?,?,?,?,?)''',
-                        (*key, row['hash'], source_turns, dated, unknown, ''))
-                    out.execute('RELEASE snapshot')
-                    out.commit()
-                except Exception as error:
+                body = store.reader().execute('SELECT messages FROM conversations WHERE hash=?', (row['hash'],)).fetchone()
+                if body:  # otherwise it was captured again meanwhile; the next pass reads that
+                    out.execute('SAVEPOINT session')
                     try:
-                        out.execute('ROLLBACK TO snapshot')
-                        out.execute('RELEASE snapshot')
-                    except sqlite3.OperationalError:
-                        out.rollback()
-                    out.execute('''INSERT OR REPLACE INTO indexed
-                        (agent,session_id,hash,source_turns,dated_turns,unknown_dates,error) VALUES(?,?,?,?,?,?,?)''',
-                        (*key, row['hash'], 0, 0, 0, str(error)[:250]))
-                    out.commit()
-                    state['error'] = str(error)[:250]
+                        turns = unpack(body[0])
+                        rows, unknown = dated(turns)
+                        found = known.get(key)
+                        session = found['id'] if found else out.execute('INSERT INTO sessions(agent,session_id,hash) VALUES(?,?,?)', (*key, '')).lastrowid
+                        write_session(out, session, rows)
+                        out.execute("UPDATE sessions SET hash=?,source_turns=?,unknown_dates=?,error='' WHERE id=?", (row['hash'], len(turns), unknown, session))
+                    except (ValueError, TypeError) as error:
+                        out.execute('ROLLBACK TO session')
+                        out.execute('INSERT INTO sessions(agent,session_id,hash,error) VALUES(?,?,?,?) ON CONFLICT(agent,session_id) DO UPDATE SET hash=excluded.hash,error=excluded.error',
+                                    (*key, row['hash'], str(error)[:250] or 'okunamadı'))
+                        state['error'] = str(error)[:250]
+                    out.execute('RELEASE session')
+                    moved += 1
                 state['done'] += 1
                 if state['done'] % 100 == 0:
-                    state.update(coverage(out))
-            for key in set(known) - live:
-                out.execute('DELETE FROM messages WHERE agent=? AND session_id=?', key)
-                out.execute('DELETE FROM indexed WHERE agent=? AND session_id=?', key)
+                    out.commit()
+                breathe()
+            alive = {(r['agent'], r['session_id']) for r in current}
+            for key, row in known.items():
+                if key not in alive:
+                    for table in ('messages', 'day_sessions'):
+                        out.execute(f'DELETE FROM {table} WHERE session=?', (row['id'],))
+                    out.execute('DELETE FROM sessions WHERE id=?', (row['id'],))
+                    moved += 1
             out.commit()
-            state.update(coverage(out))
+            state['unknown_dates'], state['errors'] = out.execute("SELECT coalesce(sum(unknown_dates),0),coalesce(sum(error<>''),0) FROM sessions").fetchone()
             if not state['errors']:
                 state.pop('error', None)
-            state['updated_at'] = datetime.now(timezone.utc).isoformat()
-    except Exception as error:
-        state['errors'] = state.get('errors', 0) + 1
-        state['error'] = str(error)[:250]
     finally:
         state['running'] = False
-    return state
+    return moved > 0
 
 
 def setup(store):
-    global DB
-    DB = store.base / 'calendar.sqlite'
-    prepare_index(DB)
-    with closing(sqlite3.connect(DB, timeout=30)) as db:
-        STATE.update(coverage(db))
+    global STORE
+    STORE = store
+    path = store.base / NAME
+    prepare_index(path)
 
     def loop():
-        last = (STATE.get('timeline_events'), STATE.get('snapshots'))
+        wake, seen = threading.Event(), None
+        store.listeners.add(wake.set)
         while True:
-            update_index(store.base, DB)
-            # Tell open interfaces that dated messages changed (SSE 'update').
-            current = (STATE.get('timeline_events'), STATE.get('snapshots'))
-            if current != last:
-                store.revision += 1
-            last = current
-            threading.Event().wait(20 if STATE.get('done', 0) < STATE.get('total', 0) else 60)
+            wake.clear()
+            version = store.version('conversations')
+            if version != seen:
+                try:
+                    if update_index(store, path):
+                        store.changed('calendar')
+                    seen = version
+                except sqlite3.Error as error:
+                    STATE['error'] = str(error)[:250]
+                    wake.wait(60)
+                    continue
+            wake.wait()
+            time.sleep(1)  # one scan captures several sessions; they are read together
 
     threading.Thread(target=loop, name='calendar-index', daemon=True).start()
+
+
+def reader(store):
+    """This thread's connection to the calendar; None where it was never built."""
+    try:
+        return store.reader(NAME)
+    except sqlite3.OperationalError:
+        return None
+
+
+def sessions_by_id(store):
+    """The current conversation of every (agent, session id)."""
+    return remember(store, 'sessions-by-id', ('conversations',), lambda: {(r['agent'], r['session_id']): r for r in store.sessions()})
+
+
+def day_sessions(store, first, last):
+    """(day, agent, session id, messages, first at, last at, first turn) of every session between two days."""
+    db = reader(store)
+    return db.execute('''SELECT d.day,s.agent,s.session_id,d.messages,d.first_at,d.last_at,d.first_turn
+        FROM day_sessions d JOIN sessions s ON s.id=d.session WHERE d.day BETWEEN ? AND ? ORDER BY d.day,d.first_at,d.session''', (first, last)).fetchall() if db else []
+
+
+def message_days(store):
+    """Messages per day, for every day that has any."""
+    def build():
+        db = reader(store)
+        return dict(db.execute('SELECT day,SUM(messages) FROM day_sessions GROUP BY day').fetchall()) if db else {}
+    return remember(store, 'message-days', ('calendar',), build)
 
 
 @router.get('/api/calendar')
@@ -233,15 +237,22 @@ def calendar(month: str, day: str = '', offset: int = 0, limit: int = 40):
             raise HTTPException(400, 'Geçerli bir gün seçilmelidir.')
     limit = max(1, min(80, limit))
     offset = max(0, offset)
-    with closing(sqlite3.connect(DB, timeout=30)) as db:
-        db.row_factory = sqlite3.Row
-        days = {r['day']: {'messages': r['messages']} for r in db.execute(
-            'SELECT day,COUNT(*) messages FROM messages WHERE day>=? AND day<=? GROUP BY day',
-            (month + '-01', month + '-31'))}
-        total = db.execute('SELECT COUNT(*) FROM messages WHERE day=?', (day,)).fetchone()[0]
-        items = [dict(r) for r in db.execute('''
-            SELECT id,day,at,agent,session_id,hash,turn_idx,role,preview,title,origin,1 source_count
-            FROM messages m WHERE day=? ORDER BY at,id LIMIT ? OFFSET ?
-        ''', (day, limit, offset))]
-    return {'days': days, 'items': items, 'total': total,
-            'indexing': STATE['running'], 'state': STATE.copy()}
+
+    def build():
+        counts = message_days(STORE)
+        items, total = [], 0
+        if counts.get(day):
+            # What the person wrote and was answered; the talk of scripts and agents only on a day that has nothing else.
+            db, sessions = reader(STORE), sessions_by_id(STORE)
+            held = {r['session']: (r['messages'], sessions.get((r['agent'], r['session_id']), {}).get('held', 'person') == 'person') for r in db.execute(
+                'SELECT d.session,d.messages,s.agent,s.session_id FROM day_sessions d JOIN sessions s ON s.id=d.session WHERE d.day=?', (day,))}
+            chosen = [session for session, (_, own) in held.items() if own] or list(held)
+            total = sum(held[session][0] for session in chosen)
+            for r in db.execute(f'''SELECT m.at,m.session,m.turn,m.role,m.origin,m.preview,s.agent,s.session_id
+                    FROM messages m JOIN sessions s ON s.id=m.session WHERE m.day=? AND m.preview<>'' AND m.session IN ({','.join('?' * len(chosen))})
+                    ORDER BY m.at,m.session,m.turn LIMIT ? OFFSET ?''', (day, *chosen, limit, offset)):
+                now = sessions.get((r['agent'], r['session_id'])) or {}
+                items.append({'id': f"{r['session']}-{r['turn']}", 'day': day, 'at': moment(r['at']), 'agent': r['agent'], 'session_id': r['session_id'],
+                              'hash': now.get('hash'), 'turn_idx': r['turn'], 'role': r['role'], 'preview': r['preview'], 'title': now.get('title', ''), 'origin': r['origin'] if held[r['session']][1] and not BRIEF.match(r['preview']) else 'agent_task'})
+        return {'days': {key: {'messages': n} for key, n in counts.items() if key.startswith(month)}, 'items': items, 'total': total}
+    return answer(STORE, ('calendar', month, day, offset, limit), ('calendar', 'conversations') if day else ('calendar',), build)

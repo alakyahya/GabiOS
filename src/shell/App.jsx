@@ -1,11 +1,14 @@
-import React, { useEffect } from 'react';
-import { Search, Moon, SunMedium, Settings, Plus, Pin } from 'lucide-react';
-import { useLocation, match, Link, navigate } from '../lib/router.js';
-import { connectLive, useLive, useQuery } from '../lib/store.js';
-import { num, relative } from '../lib/format.js';
-import { ToastProvider, IconButton, Kbd, Button, ErrorBoundary } from '../ui/index.jsx';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { Search, Moon, SunMedium, Settings, Plus, ChevronDown } from 'lucide-react';
+import { useLocation, Link, navigate } from '../lib/router.js';
+import { match } from '../lib/match.js';
+import { at } from '../lib/data.js';
+import { useLive, useQuery } from '../lib/store.js';
+import { dayKey, num, relative } from '../lib/format.js';
+import { ToastProvider, IconButton, Kbd, Button, ErrorBoundary, Popover } from '../ui/index.jsx';
 import { AREAS, areaFor, parsePanel } from './nav.js';
 import { usePrefs, setPrefs, effectiveTheme } from './prefs.js';
+import { wear } from './daylight.js';
 import { setOwnerName } from '../lib/labels.js';
 import { openPalette, openComposer, useUi } from './ui-state.js';
 import { Inspector } from './Inspector.jsx';
@@ -62,18 +65,18 @@ function NotFound() {
 }
 
 function Wordmark() {
-  return <Link to="/" className="wordmark" aria-label="GabiOS ana sayfa"><b>Gabi</b><i>OS</i></Link>;
+  return <Link to="/" className="wordmark" aria-label="GabiOS ana sayfa">GabiOS</Link>;
 }
 
-function LiveState({ overview }) {
-  const live = useLive();
-  const status = live.status || overview?.status || {};
-  if (!live.connected && live.version) return <div className="live down"><span className="pulse" /><span>Servis bağlantısı yok · yeniden deneniyor</span></div>;
-  if (status.running) {
+function LiveState() {
+  const { lost, status } = useLive();
+  if (lost) return <div className="live down"><span className="pulse" /><span>Servis bağlantısı yok · yeniden deneniyor</span></div>;
+  if (status?.running) {
     const progress = status.sources_total ? ` ${num(status.sources_done)}/${num(status.sources_total)}` : '';
     return <div className="live busy" title={status.phase}><span className="pulse" /><span>Taranıyor{progress}</span></div>;
   }
-  return <div className="live" title="Kaynaklar yaklaşık 30 saniyede bir kontrol edilir"><span className="pulse" /><span>{status.last_scan ? `Güncel · ${relative(status.last_scan)}` : 'Hazır'}</span></div>;
+  if (status?.watching) return <div className="live" title="Yeni konuşmalar birkaç saniye içinde okunur"><span className="pulse" /><span>Güncel</span></div>;
+  return <div className="live" title="Kaynaklar iki dakikada bir kontrol edilir"><span className="pulse" /><span>{status?.last_scan ? `Güncel · ${relative(status.last_scan)}` : status ? 'Hazır' : ''}</span></div>;
 }
 
 function ThemeToggle() {
@@ -82,49 +85,64 @@ function ThemeToggle() {
   return <IconButton icon={dark ? SunMedium : Moon} label={dark ? 'Açık temaya geç' : 'Koyu temaya geç'} onClick={() => setPrefs({ theme: dark ? 'light' : 'dark' })} />;
 }
 
-function Sidebar({ path, overview }) {
+/** The coloured strip at the top: areas, pinned projects, search and the state of the service. */
+function Band({ path, overview }) {
   const counts = overview?.counts || {};
-  const prefs = usePrefs();
-  const { data: projects } = useQuery('v2/projects', '/api/v2/projects');
-  const pinned = (projects?.items || []).filter((p) => prefs.pinnedProjects.includes(p.id));
-  const badge = { memory: counts.review, projects: counts.open_tasks };
+  const badge = {
+    memory: counts.review && { n: counts.review, title: 'incelemeni bekleyen kayıt' },
+    projects: counts.open_tasks && { n: counts.open_tasks, title: 'açık iş' },
+  };
   return (
-    <aside className="side" aria-label="Ana gezinme">
+    <header className="band">
       <Wordmark />
-      <button type="button" className="side-search" onClick={openPalette}>
-        <Search aria-hidden="true" /><span>Ara, git, oluştur</span><Kbd>Ctrl K</Kbd>
-      </button>
-      <div className="side-scroll">
-        <nav className="nav">
-          {AREAS.map((area) => (
-            <Link key={area.key} to={area.path} className="nav-item" aria-current={areaFor(path).key === area.key ? 'page' : undefined}>
-              <area.icon aria-hidden="true" />
-              <span>{area.label}</span>
-              {badge[area.key] ? <span className={`count ${area.key === 'memory' ? 'attention' : ''}`} title={area.key === 'memory' ? 'İncelemeni bekleyen kayıt' : 'Açık iş'}>{num(badge[area.key])}</span> : <span />}
-            </Link>
-          ))}
-        </nav>
-        <div className="side-group">
-          <span className="label">Sabitlenen projeler</span>
-          {pinned.length ? pinned.map((p) => (
-            <Link key={p.id} to={`/projeler/${p.id}`} className="pin" aria-current={path === `/projeler/${p.id}` ? 'page' : undefined}>
-              <span className="glyph" aria-hidden="true">{p.title.slice(0, 1).toLocaleUpperCase('tr-TR')}</span>
-              <span>{p.title}</span>
-            </Link>
-          )) : <p className="muted" style={{ fontSize: 12, padding: '0 9px' }}><Pin size={11} style={{ display: 'inline', verticalAlign: -1 }} /> Proje sayfasından sabitleyebilirsin.</p>}
-        </div>
+      <nav className="band-nav" aria-label="Ana gezinme">
+        {AREAS.map((area) => (
+          <Link key={area.key} to={area.path} aria-current={areaFor(path)?.key === area.key ? 'page' : undefined}>
+            {area.label}
+            {badge[area.key] ? <sup title={`${num(badge[area.key].n)} ${badge[area.key].title}`}>{num(badge[area.key].n)}</sup> : null}
+          </Link>
+        ))}
+      </nav>
+      <PinnedProjects path={path} />
+      <div className="band-tools">
+        <LiveState />
+        <button type="button" className="band-search" onClick={openPalette} aria-label="Ara, git, oluştur">
+          <Search aria-hidden="true" /><span>Ara</span><Kbd>Ctrl K</Kbd>
+        </button>
+        <button type="button" className="band-new" onClick={() => openComposer('record')} aria-label="Yeni kayıt"><Plus aria-hidden="true" /><span>Yeni kayıt</span></button>
+        <ThemeToggle />
+        <IconButton icon={Settings} label="Ayarlar" className="band-settings" onClick={() => navigate('/sistem/ayarlar')} />
       </div>
-      <div className="side-foot">
-        <Button variant="primary" icon={Plus} onClick={() => openComposer('record')}>Yeni kayıt</Button>
-        <div className="side-tools">
-          <LiveState overview={overview} />
-          <span className="spacer" />
-          <ThemeToggle />
-          <IconButton icon={Settings} label="Ayarlar" onClick={() => navigate('/sistem/ayarlar')} />
-        </div>
-      </div>
-    </aside>
+    </header>
   );
+}
+
+function PinnedProjects({ path }) {
+  const prefs = usePrefs();
+  const button = useRef(null);
+  const [open, setOpen] = useState(false);
+  const wanted = prefs.pinnedProjects.length > 0;
+  const { data: projects } = useQuery(wanted ? at.projects : null);
+  const pinned = (projects?.items || []).filter((p) => prefs.pinnedProjects.includes(p.id));
+  useEffect(() => { setOpen(false); }, [path]);
+  const close = useCallback(() => setOpen(false), []);
+  if (!pinned.length) return null;
+  return (
+    <>
+      <button type="button" ref={button} className="band-pins" aria-haspopup="menu" aria-expanded={open} onClick={() => setOpen((o) => !o)}>Sabitlenenler <ChevronDown aria-hidden="true" /></button>
+      <Popover anchor={button.current} open={open} onClose={close}>
+        {pinned.map((p) => <Link key={p.id} to={`/projeler/${p.id}`} className="menu-item" role="menuitem" aria-current={path === `/projeler/${p.id}` ? 'page' : undefined}>{p.title}</Link>)}
+      </Popover>
+    </>
+  );
+}
+
+/** The interface takes its colour from the drawing on screen, or else from the latest one. */
+function useDaylight(path) {
+  const day = match('/gun/:day', path)?.day;
+  const { data } = useQuery(at.art(day || dayKey()), { keepPrevious: false });
+  const palette = data?.art?.palette?.length ? data.art.palette : data?.last?.palette;
+  useEffect(() => { if (palette) wear(palette, !day); }, [palette?.join(), day]); // eslint-disable-line
 }
 
 function MobileBar({ path, overview }) {
@@ -132,7 +150,7 @@ function MobileBar({ path, overview }) {
   return (
     <nav className="mobile-bar" aria-label="Ana gezinme">
       {AREAS.map((area) => (
-        <Link key={area.key} to={area.path} aria-current={areaFor(path).key === area.key ? 'page' : undefined}>
+        <Link key={area.key} to={area.path} aria-current={areaFor(path)?.key === area.key ? 'page' : undefined}>
           <area.icon aria-hidden="true" />{area.label}
           {area.key === 'memory' && review ? <i className="dot" aria-label={`${review} kayıt incelemede`} /> : null}
         </Link>
@@ -144,11 +162,11 @@ function MobileBar({ path, overview }) {
 function Shell() {
   const location = useLocation();
   const ui = useUi();
-  const { data: overview } = useQuery('v3/overview', '/api/v3/overview');
+  const { data: overview } = useQuery(at.overview);
   setOwnerName(overview?.owner_name);
   const panel = parsePanel(location.search.get('panel'));
+  useDaylight(location.path);
 
-  useEffect(() => { connectLive(); }, []);
   useEffect(() => {
     const onKey = (event) => {
       if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') {
@@ -160,23 +178,14 @@ function Shell() {
     return () => window.removeEventListener('keydown', onKey);
   }, []);
   useEffect(() => {
-    const area = areaFor(location.path);
-    document.title = `${area.label} · GabiOS`;
+    document.title = `${areaFor(location.path)?.label || 'Bu sayfa yok'} · GabiOS`;
   }, [location.path]);
 
   return (
     <div className={`app ${panel ? 'with-inspector' : ''}`}>
       <a className="sr-only" href="#main">İçeriğe geç</a>
-      <Sidebar path={location.path} overview={overview} />
-      <main className="main" id="main">
-        <div className="mobile-top">
-          <Wordmark />
-          <IconButton icon={Search} label="Ara" onClick={openPalette} />
-          <IconButton icon={Plus} label="Yeni kayıt" onClick={() => openComposer('record')} />
-          <ThemeToggle />
-        </div>
-        <div className="main-scroll"><ErrorBoundary resetKey={location.path}>{resolve(location.path)}</ErrorBoundary></div>
-      </main>
+      <Band path={location.path} overview={overview} />
+      <main className="main" id="main"><ErrorBoundary resetKey={location.path}>{resolve(location.path)}</ErrorBoundary></main>
       {panel && <ErrorBoundary resetKey={location.search.get('panel')}><Inspector panel={panel} /></ErrorBoundary>}
       <MobileBar path={location.path} overview={overview} />
       {ui.palette && <CommandPalette />}

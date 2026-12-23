@@ -1,10 +1,10 @@
 """Local Ollama endpoint with bounded memory retrieval and conversation capture."""
-import json,uuid,hashlib,asyncio
+import json,hashlib
 import httpx
 from fastapi import APIRouter,Request,HTTPException
 from fastapi.responses import StreamingResponse
 from starlette.concurrency import run_in_threadpool
-from .core import now
+from .core import now,unpack
 router=APIRouter();UPSTREAM='http://127.0.0.1:11434';STORE=None
 def setup(store):global STORE;STORE=store
 @router.get('/api/tags')
@@ -53,7 +53,7 @@ async def chat(request:Request):
 def capture(session,messages,output,project='Tümü'):
  from .sources import turn,digest
  with STORE.lock:row=STORE.db.execute("select messages from conversations where agent='Ollama' and session_id=?",(session,)).fetchone()
- previous=json.loads(row[0]) if row else []
+ previous=unpack(row[0]) if row else []
  turns=[]
  for m in messages:
   if m.get('role') not in ('user','assistant'):continue

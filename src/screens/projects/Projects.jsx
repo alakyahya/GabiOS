@@ -1,12 +1,15 @@
 import React, { useMemo, useState } from 'react';
-import { Plus, LayoutGrid, List, Search, FolderOpen, RefreshCw } from 'lucide-react';
-import { useQuery, invalidate } from '../../lib/store.js';
+import { Plus, List, Table2, Search, FolderKanban } from 'lucide-react';
+import { useQuery } from '../../lib/store.js';
+import { at } from '../../lib/data.js';
 import { post } from '../../lib/api.js';
 import { Link, useLocation, setParams, navigate } from '../../lib/router.js';
 import { PROJECT_STATE } from '../../lib/labels.js';
 import { relative, num } from '../../lib/format.js';
-import { Button, Segmented, Badge, Empty, Skeleton, ErrorNotice, useToast } from '../../ui/index.jsx';
+import { Button, Section, Segmented, Badge, Empty, Skeleton, ErrorNotice, useToast } from '../../ui/index.jsx';
 import { openComposer } from '../../shell/ui-state.js';
+import { usePrefs } from '../../shell/prefs.js';
+import { answersTo } from './ChooseProject.jsx';
 
 const STATE_TONE = { active: 'ok', planned: 'info', paused: 'warn', completed: 'stamp', unknown: '' };
 
@@ -20,36 +23,67 @@ export function activity(project) {
   return { label: `${Math.round(days / 30)} aydır sessiz`, tone: 'outline', derived: true };
 }
 
-function ScanLine() {
-  const { data } = useQuery('v3/projects/scan', '/api/v3/projects/scan');
+/** Where the list comes from, and whether Claude has read everything. */
+function Reading() {
+  const toast = useToast();
+  const { data } = useQuery(at.projectReading);
+  async function read() {
+    try {
+      await post(at.projectReading);
+      toast('Claude bekleyen konuşmaları okuyor');
+    } catch (error) { toast(error.message, { tone: 'error' }); }
+  }
+  const waiting = data && data.waiting > 0 && !data.running;
   return (
-    <p>
-      Projeler <code>{data?.workspace || 'GabiWorkspace'}</code> klasöründen kendiliğinden bulunur ve {data?.interval_minutes || 30} dakikada bir yeniden taranır.
-      {' '}{data?.running ? 'Şu an taranıyor.' : data?.last_run ? `Son tarama ${relative(data.last_run)}.` : ''} Kartları Kâhya konuşmalardan ve klasörlerden güncel tutar.
-    </p>
+    <>
+      <p>
+        {data?.alone ? 'Claude bağlı olmadığı için şimdilik her çalışma klasörü bir proje sayılıyor. Bağlandığında projeler konuşmalarından bulunur.'
+          : 'Konuşmalarından kendiliğinden bulunur: Claude neyin üzerinde çalıştığına bakar, her konuşmayı projesine bağlar. Klasör adları proje sayılmaz.'}
+        {data?.running && <> Şu an okunuyor{data.left > 0 && <>, {num(data.left)} konuşma kaldı</>}.</>}
+        {waiting && data.available && <> Okunmayı bekleyen {num(data.waiting)} konuşma var. <button type="button" className="link" onClick={read}>Şimdi oku</button></>}
+        {waiting && !data.available && !data.alone && <> Claude'a şu an ulaşılamıyor; bekleyen {num(data.waiting)} konuşma ulaşılınca okunacak.</>}
+      </p>
+      {data?.error && <p className="muted">Son okuma tamamlanamadı, yeniden denenecek: {data.error}</p>}
+    </>
   );
 }
 
-function ScanButton() {
-  const toast = useToast();
-  const [busy, setBusy] = React.useState(false);
-  async function scan() {
-    setBusy(true);
-    try {
-      const result = await post('/api/v3/projects/scan');
-      invalidate('');
-      toast(result.created ? `${result.created} yeni proje eklendi` : `${result.folders || 0} klasör tarandı; yeni proje yok`);
-    } catch (error) { toast(error.message, { tone: 'error' }); } finally { setBusy(false); }
-  }
-  return <Button icon={RefreshCw} busy={busy} onClick={scan}>Şimdi tara</Button>;
+const AGES = [['Bu hafta', 7], ['Bu ay', 30], ['Son üç ay', 90]];
+const ageLabel = (last) => {
+  if (!last) return 'Hareketsiz';
+  const days = (Date.now() - new Date(last).getTime()) / 864e5;
+  return AGES.find(([, limit]) => days < limit)?.[0] || 'Daha eski';
+};
+
+function LedgerRow({ project: p }) {
+  const facts = [p.open && `${num(p.open)} açık iş`, p.records && `${num(p.records)} kayıt`, p.conversations && `${num(p.conversations)} konuşma`].filter(Boolean);
+  const state = p.state && p.state !== 'unknown' && p.state !== 'active' ? activity(p) : null;
+  return (
+    <Link to={`/projeler/${p.id}`} className="ledger-row">
+      <span className="ledger-name">
+        <h3>{p.title}</h3>
+        {typeof p.match === 'string' && <span className="muted">{p.match}</span>}
+      </span>
+      <span className="ledger-text">
+        {p.next_step ? <><b>Sırada:</b> {p.next_step}</> : p.purpose || <span className="muted">Amaç ve sıradaki adım yazılmadı.</span>}
+      </span>
+      <span className="ledger-facts">
+        {state && <Badge tone={state.tone}>{state.label}</Badge>}
+        {p.blocked > 0 && <Badge tone="risk">{p.blocked} engelli iş</Badge>}
+        <span>{facts.join(', ')}</span>
+        <span>{p.last ? relative(p.last) : ''}</span>
+      </span>
+    </Link>
+  );
 }
 
 export function Projects() {
   const location = useLocation();
-  const view = location.search.get('gorunum') || 'grid';
+  const view = location.search.get('gorunum') === 'list' ? 'list' : 'ledger';
+  const { pinnedProjects } = usePrefs();
   const [query, setQuery] = useState('');
-  const { data, loading, error, reload } = useQuery('v2/workspace', '/api/v2/workspace');
-  const { data: stats } = useQuery('v3/projects', '/api/v3/projects');
+  const { data, loading, error, reload } = useQuery(at.workspace);
+  const { data: stats } = useQuery(at.projectStats);
 
   const projects = useMemo(() => {
     const tasks = data?.tasks || [];
@@ -63,14 +97,20 @@ export function Projects() {
         done: own.filter((t) => t.status === 'done').length,
         records: s.records || 0,
         conversations: s.conversations || 0,
-        group: s.group || p.group,
-        missing: s.folder_missing,
-        topAgent: s.top_agent,
+        match: answersTo(p, query),
         last: s.last_activity || p.updatedAt,
       };
-    }).filter((p) => !query || p.title.toLocaleLowerCase('tr-TR').includes(query.toLocaleLowerCase('tr-TR')))
+    }).filter((p) => p.match)
       .sort((a, b) => (b.last || '').localeCompare(a.last || ''));
   }, [data, stats, query]);
+  const groups = useMemo(() => {
+    const map = new Map();
+    for (const p of projects) {
+      const label = pinnedProjects.includes(p.id) ? 'Sabitlenenler' : ageLabel(p.last);
+      map.set(label, [...(map.get(label) || []), p]);
+    }
+    return [...map].sort(([a], [b]) => (b === 'Sabitlenenler') - (a === 'Sabitlenenler'));
+  }, [projects, pinnedProjects]);
 
   return (
     <div className="page">
@@ -78,44 +118,31 @@ export function Projects() {
         <div className="row">
           <h1>Projeler</h1>
           <div className="actions">
-            <ScanButton />
             <Link to="/projeler/isler" className="btn">Tüm işler</Link>
             <Button variant="primary" icon={Plus} onClick={() => openComposer('project')}>Yeni proje</Button>
           </div>
         </div>
-        <ScanLine />
+        <Reading />
       </header>
       <div className="toolbar">
-        <div className="search-input" style={{ flex: 1, maxWidth: 320 }}>
+        <div className="search-input" style={{ flex: 1, maxWidth: 420 }}>
           <Search aria-hidden="true" />
           <input className="input" id="project-search" placeholder="Proje ara" value={query} onChange={(e) => setQuery(e.target.value)} />
         </div>
-        <Segmented label="Görünüm" value={view} onChange={(v) => setParams({ gorunum: v === 'grid' ? null : v })}
-          items={[{ value: 'grid', label: 'Kart', icon: LayoutGrid }, { value: 'list', label: 'Liste', icon: List }]} />
+        <Segmented label="Görünüm" value={view} onChange={(v) => setParams({ gorunum: v === 'ledger' ? null : v })}
+          items={[{ value: 'ledger', label: 'Liste', icon: List }, { value: 'list', label: 'Tablo', icon: Table2 }]} />
       </div>
       <ErrorNotice error={error} onRetry={reload} />
       {loading ? <Skeleton rows={6} /> : !projects.length ? (
-        <Empty center icon={FolderOpen} title={query ? 'Eşleşen proje yok' : 'Henüz proje yok'} action={<Button variant="primary" icon={Plus} onClick={() => openComposer('project')}>Proje oluştur</Button>}>
-          Konuşmalarda geçen proje adları burada kendiliğinden belirir.
+        <Empty center icon={FolderKanban} title={query ? 'Eşleşen proje yok' : 'Henüz proje yok'} action={<Button variant="primary" icon={Plus} onClick={() => openComposer('project')}>Proje oluştur</Button>}>
+          Ajanlarla üzerinde çalıştığın projeler burada kendiliğinden belirir.
         </Empty>
-      ) : view === 'grid' ? (
-        <div className="project-grid">
-          {projects.map((p) => (
-            <Link key={p.id} to={`/projeler/${p.id}`} className="project-card">
-              <div className="project-card-top">
-                <span className="glyph">{p.title.slice(0, 1).toLocaleUpperCase('tr-TR')}</span>
-                <Badge tone={activity(p).tone} title={activity(p).derived ? 'Konuşmalardan çıkarıldı' : undefined}>{activity(p).label}</Badge>
-              </div>
-              <h3>{p.title}</h3>
-              {(p.group || p.missing) && <span className="project-group">{p.missing ? 'Klasörü bulunamadı' : p.group}</span>}
-              <p className={p.next_step || p.purpose ? '' : 'muted'}>{p.next_step ? <><span className="label" style={{ marginRight: 6 }}>Sıradaki</span>{p.next_step}</> : p.purpose || (p.topAgent ? `Çoğunlukla ${p.topAgent} ile çalışıldı. Amaç ve sıradaki adım henüz yazılmadı.` : 'Amaç ve sıradaki adım henüz yazılmadı.')}</p>
-              <div className="project-card-foot">
-                <span><b className="tnum">{num(p.open)}</b> açık iş{p.blocked ? <em> · {p.blocked} engelli</em> : null}</span>
-                <span><b className="tnum">{num(p.records)}</b> kayıt</span>
-                <span><b className="tnum">{num(p.conversations)}</b> konuşma</span>
-                <span className="muted">{p.last ? relative(p.last) : ''}</span>
-              </div>
-            </Link>
+      ) : view === 'ledger' ? (
+        <div className="ledger">
+          {groups.map(([label, items]) => (
+            <Section key={label} title={label} actions={<span className="count">{items.length} proje</span>}>
+              <div className="list">{items.map((p) => <LedgerRow key={p.id} project={p} />)}</div>
+            </Section>
           ))}
         </div>
       ) : (

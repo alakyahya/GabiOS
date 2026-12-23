@@ -1,24 +1,19 @@
-import React, { Suspense, lazy } from 'react';
-import { Plus } from 'lucide-react';
+import React from 'react';
 import { navigate } from '../../lib/router.js';
 import { useQuery } from '../../lib/store.js';
-import { Tabs, Button, Skeleton } from '../../ui/index.jsx';
-import { openComposer } from '../../shell/ui-state.js';
+import { at } from '../../lib/data.js';
+import { Tabs } from '../../ui/index.jsx';
 import { Inbox } from './Inbox.jsx';
 import { Records } from './Records.jsx';
-
-const Atlas = lazy(() => import('./Atlas.jsx'));
+import Atlas from './Atlas.jsx';
 
 export function Memory({ tab }) {
-  const { data: overview } = useQuery('v3/overview', '/api/v3/overview');
+  const { data: overview } = useQuery(at.overview);
   const counts = overview?.counts || {};
   return (
     <div className={`page ${tab === 'atlas' ? 'full' : ''}`}>
       <header className="page-head">
-        <div className="row">
-          <h1>Hafıza</h1>
-          <div className="actions"><Button variant="primary" icon={Plus} onClick={() => openComposer('record')}>Yeni kayıt</Button></div>
-        </div>
+        <div className="row"><h1>Hafıza</h1></div>
         <p>Ajanların her konuşmada okuduğu kalıcı kararlar, tercihler ve kurallar. Onaylı kayıtlar bağlama girer; incelemedekiler girmez.</p>
       </header>
       <Tabs value={tab} label="Hafıza bölümleri" onChange={(v) => navigate({ inbox: '/hafiza', records: '/hafiza/kayitlar', atlas: '/hafiza/atlas' }[v])} items={[
@@ -28,7 +23,7 @@ export function Memory({ tab }) {
       ]} />
       {tab === 'inbox' && <Inbox />}
       {tab === 'records' && <Records />}
-      {tab === 'atlas' && <Suspense fallback={<Skeleton rows={6} />}><Atlas /></Suspense>}
+      {tab === 'atlas' && <Atlas />}
     </div>
   );
 }
